@@ -1,4 +1,4 @@
-import { PDFArray, PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFName, PDFRawStream, PDFRef, decodePDFRawStream } from 'pdf-lib';
 import pako from 'pako';
 
 function bytesToLatin1(bytes) {
@@ -30,7 +30,6 @@ function multiplyMatrices(m1, m2) {
 }
 
 function decodePdfLiteralString(token) {
-  // token starts with ( and ends with )
   const inner = token.slice(1, -1);
   let res = '';
   for (let i = 0; i < inner.length; i++) {
@@ -71,7 +70,6 @@ function decodePdfHexString(token) {
   for (let i = 0; i < padded.length; i += 2) {
     bytes.push(parseInt(padded.slice(i, i + 2), 16));
   }
-  // Support 1-byte WinAnsi and simple 2-byte big-endian ASCII (00 XX)
   const looksTwoByte = bytes.length >= 4 && bytes.length % 2 === 0 && bytes[0] === 0 && bytes[2] === 0;
   if (looksTwoByte) {
     for (let i = 0; i < bytes.length; i += 2) {
@@ -87,8 +85,7 @@ function decodePdfHexString(token) {
 }
 
 /**
- * Tokenizes a PDF content stream into atomic tokens with exact character offsets
- * so matched operators can be surgically omitted without corrupting surrounding graphics.
+ * Tokenizes a PDF content stream into atomic tokens with exact character offsets.
  */
 function tokenizeContentStream(src) {
   const tokens = [];
@@ -98,13 +95,11 @@ function tokenizeContentStream(src) {
   while (i < len) {
     const ch = src[i];
 
-    // Whitespace
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\0') {
       i++;
       continue;
     }
 
-    // Comment
     if (ch === '%') {
       const start = i;
       while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
@@ -112,7 +107,6 @@ function tokenizeContentStream(src) {
       continue;
     }
 
-    // Literal string (...)
     if (ch === '(') {
       const start = i;
       let depth = 1;
@@ -131,7 +125,6 @@ function tokenizeContentStream(src) {
       continue;
     }
 
-    // Dict << >> or Hex string <...>
     if (ch === '<') {
       if (src[i + 1] === '<') {
         tokens.push({ type: 'dictStart', value: '<<', start: i, end: i + 2 });
@@ -163,7 +156,6 @@ function tokenizeContentStream(src) {
       continue;
     }
 
-    // Name /Foo
     if (ch === '/') {
       const start = i;
       i++;
@@ -172,7 +164,6 @@ function tokenizeContentStream(src) {
       continue;
     }
 
-    // Number or operator word
     const start = i;
     while (i < len && !/[\s()<>[\]{}/%]/.test(src[i])) i++;
     const word = src.slice(start, i);
@@ -185,7 +176,6 @@ function tokenizeContentStream(src) {
       end: i,
     });
 
-    // Skip inline image binary payload between ID and EI
     if (!isNum && word === 'ID') {
       const eiMatch = src.slice(i).search(/\sEI(?:\s|$)/);
       if (eiMatch !== -1) {
@@ -197,65 +187,126 @@ function tokenizeContentStream(src) {
   return tokens;
 }
 
-function getDecodedPageContentString(pdfDoc, page) {
+function decodeRawStreamString(streamObj) {
+  try {
+    return bytesToLatin1(decodePDFRawStream(streamObj).decode());
+  } catch {
+    try {
+      return bytesToLatin1(pako.inflate(streamObj.getContents()));
+    } catch {
+      return bytesToLatin1(streamObj.getContents());
+    }
+  }
+}
+
+function collectStreams(item, out = []) {
+  if (item instanceof PDFRawStream) {
+    out.push(item);
+  } else if (item instanceof PDFArray) {
+    for (let i = 0; i < item.size(); i++) {
+      collectStreams(item.lookup(i), out);
+    }
+  }
+  return out;
+}
+
+function getDecodedPageContentString(page) {
   const contents = page.node.Contents();
   if (!contents) return '';
-
-  const streams = [];
-  if (contents instanceof PDFRawStream) {
-    streams.push(contents);
-  } else if (contents instanceof PDFArray) {
-    for (let i = 0; i < contents.size(); i++) {
-      const item = contents.lookup(i);
-      if (item instanceof PDFRawStream) streams.push(item);
-    }
-  }
-
-  const parts = [];
-  for (const st of streams) {
-    try {
-      const decoded = decodePDFRawStream(st).decode();
-      parts.push(bytesToLatin1(decoded));
-    } catch {
-      try {
-        const raw = st.getContents();
-        parts.push(bytesToLatin1(pako.inflate(raw)));
-      } catch {
-        parts.push(bytesToLatin1(st.getContents()));
-      }
-    }
-  }
-  return parts.join('\n');
+  const streams = collectStreams(contents);
+  return streams.map(decodeRawStreamString).join('\n');
 }
 
 /**
- * Surgically strips matched text operators (Tj, TJ, ', ") and image Do operators
- * from the PDF page's content stream using exact PDF user-space coordinate & text matching.
- * Returns lists of matched/unmatched items so the exporter only uses background fallback
- * when an item could not be reached in the top-level stream (e.g. Form XObjects).
+ * Returns a Set of PDFRef tags (`.toString()`) for Optional Content Groups (OCGs)
+ * that are turned OFF in the source document's OCProperties so hidden layers don't
+ * unexpectedly become visible after copyPages().
  */
-export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], removedImages = [] }) {
-  if (removedRawTextItems.length === 0 && removedImages.length === 0) {
-    return { matchedTextCount: 0, unmatchedTextItems: [], matchedImageCount: 0, unmatchedImages: [] };
-  }
+export function getHiddenOcgRefSet(srcDoc) {
+  const hiddenRefs = new Set();
+  try {
+    const ocProps = srcDoc.catalog.lookup(PDFName.of('OCProperties'));
+    if (!(ocProps instanceof PDFDict)) return hiddenRefs;
 
-  const src = getDecodedPageContentString(pdfDoc, page);
-  if (!src) {
-    return {
-      matchedTextCount: 0,
-      unmatchedTextItems: removedRawTextItems,
-      matchedImageCount: 0,
-      unmatchedImages: removedImages,
-    };
-  }
+    const allOcgRefs = [];
+    const ocgsArr = ocProps.lookup(PDFName.of('OCGs'));
+    if (ocgsArr instanceof PDFArray) {
+      for (let i = 0; i < ocgsArr.size(); i++) {
+        const ref = ocgsArr.get(i);
+        if (ref instanceof PDFRef) allOcgRefs.push(ref);
+      }
+    }
 
+    const defaultCfg = ocProps.lookup(PDFName.of('D'));
+    if (!(defaultCfg instanceof PDFDict)) return hiddenRefs;
+
+    const baseState = defaultCfg.lookup(PDFName.of('BaseState'));
+    const baseOff = baseState instanceof PDFName && baseState.asString() === '/OFF';
+
+    const onSet = new Set();
+    const onArr = defaultCfg.lookup(PDFName.of('ON'));
+    if (onArr instanceof PDFArray) {
+      for (let i = 0; i < onArr.size(); i++) {
+        const ref = onArr.get(i);
+        if (ref instanceof PDFRef) onSet.add(ref.toString());
+      }
+    }
+
+    const offArr = defaultCfg.lookup(PDFName.of('OFF'));
+    if (offArr instanceof PDFArray) {
+      for (let i = 0; i < offArr.size(); i++) {
+        const ref = offArr.get(i);
+        if (ref instanceof PDFRef) hiddenRefs.add(ref.toString());
+      }
+    }
+
+    if (baseOff) {
+      for (const ref of allOcgRefs) {
+        if (!onSet.has(ref.toString())) hiddenRefs.add(ref.toString());
+      }
+    }
+  } catch {
+    // ignore malformed OCProperties
+  }
+  return hiddenRefs;
+}
+
+export function getHiddenPropertyNamesForPage(pageNode, hiddenOcgRefs) {
+  const hiddenPropNames = new Set();
+  if (!hiddenOcgRefs || hiddenOcgRefs.size === 0) return hiddenPropNames;
+  try {
+    const res = pageNode.lookup(PDFName.of('Resources'));
+    if (!(res instanceof PDFDict)) return hiddenPropNames;
+    const props = res.lookup(PDFName.of('Properties'));
+    if (!(props instanceof PDFDict)) return hiddenPropNames;
+    for (const [k, v] of props.entries()) {
+      if (v instanceof PDFRef && hiddenOcgRefs.has(v.toString())) {
+        hiddenPropNames.add(k.asString());
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return hiddenPropNames;
+}
+
+function processStreamTextAndImages({
+  src,
+  resourcesDict,
+  initialCtm = [1, 0, 0, 1, 0, 0],
+  removedRawTextItems,
+  removedImages,
+  matchedTextIds,
+  matchedImageIds,
+  hiddenPropNames,
+  depth = 0,
+  pdfDoc,
+  hiddenOcgRefs,
+}) {
   const tokens = tokenizeContentStream(src);
-  const removals = []; // Array of { start, end, replacement }
+  const removals = [];
 
-  const matchedTextIds = new Set();
-  const matchedImageIds = new Set();
-
-  let ctm = [1, 0, 0, 1, 0, 0];
+  let ctm = [...initialCtm];
   const ctmStack = [];
   let inText = false;
   let tm = [1, 0, 0, 1, 0, 0];
@@ -263,6 +314,7 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
   let leading = 0;
 
   let operandStack = [];
+  const mcStack = []; // track BDC/BMC/EMC nesting for hidden OC layers
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -275,8 +327,36 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
 
     const op = tok.value;
 
-    // Handle inline image ID ... BI ... EI safely (skip binary blob)
     if (op === 'BI') {
+      operandStack = [];
+      continue;
+    }
+
+    // Track Optional Content marked content (/OC /PropName BDC ... EMC)
+    if (op === 'BDC' || op === 'BMC') {
+      let hiddenStart = null;
+      if (op === 'BDC' && operandStack.length >= 2 && hiddenPropNames?.size > 0) {
+        const tagTok = operandStack[operandStack.length - 2];
+        const propTok = operandStack[operandStack.length - 1];
+        if (
+          tagTok?.type === 'name' &&
+          tagTok.value === '/OC' &&
+          propTok?.type === 'name' &&
+          hiddenPropNames.has(propTok.value)
+        ) {
+          hiddenStart = tagTok.start;
+        }
+      }
+      mcStack.push({ hiddenStart });
+      operandStack = [];
+      continue;
+    }
+
+    if (op === 'EMC') {
+      const topMc = mcStack.pop();
+      if (topMc?.hiddenStart !== null && topMc?.hiddenStart !== undefined) {
+        removals.push({ start: topMc.hiddenStart, end: tok.end, replacement: ' ' });
+      }
       operandStack = [];
       continue;
     }
@@ -284,7 +364,7 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
     if (op === 'q') {
       ctmStack.push([...ctm]);
     } else if (op === 'Q') {
-      ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      ctm = ctmStack.pop() || [...initialCtm];
     } else if (op === 'cm' && operandStack.length >= 6) {
       const m = operandStack.slice(-6).map((t) => t.num ?? 0);
       ctm = multiplyMatrices(ctm, m);
@@ -319,7 +399,6 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
       const curX = fullMatrix[4];
       const curY = fullMatrix[5];
 
-      // Extract readable ASCII text from operands for secondary verification
       let opStart = tok.start;
       let decodedPieces = '';
 
@@ -346,7 +425,6 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
         decodedPieces = operandStack[operandStack.length - 1].decoded || '';
       }
 
-      // Check against any target removedRawTextItems (match all items covered by this Tj/TJ operator)
       const hits = removedRawTextItems.filter((item) => {
         const dx = Math.abs(curX - item.pdfX);
         const dy = Math.abs(curY - item.pdfY);
@@ -367,43 +445,94 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
 
       if (hits.length > 0) {
         hits.forEach((h) => matchedTextIds.add(h._uid));
-        // Preserve leading advance if ' or "
         const replacement = op === "'" || op === '"' ? ' T* ' : ' ';
         removals.push({ start: opStart, end: tok.end, replacement });
       }
     } else if (op === 'Do' && operandStack.length >= 1) {
       const nameTok = operandStack[operandStack.length - 1];
       if (nameTok.type === 'name') {
-        const resName = nameTok.value.slice(1); // strip leading /
-        // Compute CTM image bounding box center
-        const corners = [
-          [0, 0],
-          [1, 0],
-          [0, 1],
-          [1, 1],
-        ].map(([ux, uy]) => [
-          ctm[0] * ux + ctm[2] * uy + ctm[4],
-          ctm[1] * ux + ctm[3] * uy + ctm[5],
-        ]);
-        const minX = Math.min(...corners.map((c) => c[0]));
-        const minY = Math.min(...corners.map((c) => c[1]));
-        const w = Math.max(...corners.map((c) => c[0])) - minX;
-        const h = Math.max(...corners.map((c) => c[1])) - minY;
+        const resName = nameTok.value.slice(1);
+        let handledAsForm = false;
 
-        const hitImg = removedImages.find((img) => {
-          if (matchedImageIds.has(img.id)) return false;
-          const sameName = img.resourceName && img.resourceName === resName;
-          const posClose =
-            Math.abs(minX - img.pdfX) <= 12 &&
-            Math.abs(minY - img.pdfY) <= 12 &&
-            Math.abs(w - img.pdfWidth) <= 18 &&
-            Math.abs(h - img.pdfHeight) <= 18;
-          return posClose || (sameName && Math.abs(minY - img.pdfY) <= 30);
-        });
+        // Check if this XObject is a Form XObject (recurse up to depth 3 or strip if hidden OC)
+        if (resourcesDict instanceof PDFDict && depth < 3) {
+          const xObjs = resourcesDict.lookup(PDFName.of('XObject'));
+          if (xObjs instanceof PDFDict) {
+            const xObj = xObjs.lookup(PDFName.of(resName));
+            if (xObj instanceof PDFRawStream) {
+              const subtype = xObj.dict.lookup(PDFName.of('Subtype'));
+              if (subtype instanceof PDFName && subtype.asString() === '/Form') {
+                handledAsForm = true;
+                const ocRef = xObj.dict.get(PDFName.of('OC'));
+                if (ocRef instanceof PDFRef && hiddenOcgRefs?.has(ocRef.toString())) {
+                  removals.push({ start: nameTok.start, end: tok.end, replacement: ' ' });
+                } else {
+                  let formMatrix = [1, 0, 0, 1, 0, 0];
+                  const matArr = xObj.dict.lookup(PDFName.of('Matrix'));
+                  if (matArr instanceof PDFArray && matArr.size() === 6) {
+                    formMatrix = Array.from({ length: 6 }, (_, idx) => {
+                      const numObj = matArr.lookup(idx);
+                      return typeof numObj?.asNumber === 'function' ? numObj.asNumber() : 0;
+                    });
+                  }
+                  const formRes = xObj.dict.lookup(PDFName.of('Resources')) || resourcesDict;
+                  const formSrc = decodeRawStreamString(xObj);
+                  const formHiddenProps = getHiddenPropertyNamesForPage(xObj.dict, hiddenOcgRefs);
+                  const updatedFormSrc = processStreamTextAndImages({
+                    src: formSrc,
+                    resourcesDict: formRes,
+                    initialCtm: multiplyMatrices(ctm, formMatrix),
+                    removedRawTextItems,
+                    removedImages,
+                    matchedTextIds,
+                    matchedImageIds,
+                    hiddenPropNames: formHiddenProps,
+                    depth: depth + 1,
+                    pdfDoc,
+                    hiddenOcgRefs,
+                  });
+                  if (updatedFormSrc !== null) {
+                    const newForm = pdfDoc.context.flateStream(latin1ToBytes(updatedFormSrc), xObj.dict.clone(pdfDoc.context));
+                    // Replace stream contents via new indirect ref in XObject dict
+                    const formRef = pdfDoc.context.register(newForm);
+                    xObjs.set(PDFName.of(resName), formRef);
+                  }
+                }
+              }
+            }
+          }
+        }
 
-        if (hitImg) {
-          matchedImageIds.add(hitImg.id);
-          removals.push({ start: nameTok.start, end: tok.end, replacement: ' ' });
+        if (!handledAsForm) {
+          const corners = [
+            [0, 0],
+            [1, 0],
+            [0, 1],
+            [1, 1],
+          ].map(([ux, uy]) => [
+            ctm[0] * ux + ctm[2] * uy + ctm[4],
+            ctm[1] * ux + ctm[3] * uy + ctm[5],
+          ]);
+          const minX = Math.min(...corners.map((c) => c[0]));
+          const minY = Math.min(...corners.map((c) => c[1]));
+          const w = Math.max(...corners.map((c) => c[0])) - minX;
+          const h = Math.max(...corners.map((c) => c[1])) - minY;
+
+          const hitImg = removedImages.find((img) => {
+            if (matchedImageIds.has(img.id)) return false;
+            const sameName = img.resourceName && img.resourceName === resName;
+            const posClose =
+              Math.abs(minX - img.pdfX) <= 12 &&
+              Math.abs(minY - img.pdfY) <= 12 &&
+              Math.abs(w - img.pdfWidth) <= 18 &&
+              Math.abs(h - img.pdfHeight) <= 18;
+            return posClose || (sameName && Math.abs(minY - img.pdfY) <= 30);
+          });
+
+          if (hitImg) {
+            matchedImageIds.add(hitImg.id);
+            removals.push({ start: nameTok.start, end: tok.end, replacement: ' ' });
+          }
         }
       }
     }
@@ -411,14 +540,57 @@ export function editPageContentStream(pdfDoc, page, { removedRawTextItems = [], 
     operandStack = [];
   }
 
-  if (removals.length > 0) {
-    // Apply removals in reverse character offset order
-    removals.sort((a, b) => b.start - a.start);
-    let updated = src;
-    for (const r of removals) {
-      updated = updated.slice(0, r.start) + r.replacement + updated.slice(r.end);
-    }
+  if (removals.length === 0) return null;
 
+  removals.sort((a, b) => b.start - a.start);
+  let updated = src;
+  for (const r of removals) {
+    updated = updated.slice(0, r.start) + r.replacement + updated.slice(r.end);
+  }
+  return updated;
+}
+
+/**
+ * Surgically strips matched text operators (Tj, TJ, ', "), image Do operators,
+ * and hidden Optional Content (OFF) layers from the PDF page's content stream & Form XObjects.
+ */
+export function editPageContentStream(
+  pdfDoc,
+  page,
+  { removedRawTextItems = [], removedImages = [], hiddenOcgRefs = new Set(), hiddenPropNames: precomputedHiddenProps = null }
+) {
+  const hiddenPropNames = precomputedHiddenProps || getHiddenPropertyNamesForPage(page.node, hiddenOcgRefs);
+  if (removedRawTextItems.length === 0 && removedImages.length === 0 && hiddenPropNames.size === 0) {
+    return { matchedTextCount: 0, unmatchedTextItems: [], matchedImageCount: 0, unmatchedImages: [] };
+  }
+
+  const src = getDecodedPageContentString(page);
+  if (!src) {
+    return {
+      matchedTextCount: 0,
+      unmatchedTextItems: removedRawTextItems,
+      matchedImageCount: 0,
+      unmatchedImages: removedImages,
+    };
+  }
+
+  const matchedTextIds = new Set();
+  const matchedImageIds = new Set();
+  const resDict = page.node.lookup(PDFName.of('Resources'));
+
+  const updated = processStreamTextAndImages({
+    src,
+    resourcesDict: resDict,
+    removedRawTextItems,
+    removedImages,
+    matchedTextIds,
+    matchedImageIds,
+    hiddenPropNames,
+    pdfDoc,
+    hiddenOcgRefs,
+  });
+
+  if (updated !== null) {
     const newStream = pdfDoc.context.flateStream(latin1ToBytes(updated));
     const streamRef = pdfDoc.context.register(newStream);
     page.node.set(PDFName.of('Contents'), streamRef);

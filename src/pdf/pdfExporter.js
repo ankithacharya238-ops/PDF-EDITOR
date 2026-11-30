@@ -1,6 +1,6 @@
-import { PDFDocument, StandardFonts, degrees, rgb, LineCapStyle } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, StandardFonts, degrees, rgb, LineCapStyle } from 'pdf-lib';
 import { resolveFontOption } from '../config/editorConfig.js';
-import { editPageContentStream } from './pdfStreamEditor.js';
+import { editPageContentStream, getHiddenOcgRefSet, getHiddenPropertyNamesForPage } from './pdfStreamEditor.js';
 
 function hexToRgbTuple(hex = '#0f172a') {
   if (!hex || typeof hex !== 'string') return null;
@@ -45,6 +45,74 @@ function sanitizeHighlightColor(color) {
   const trimmed = color.trim();
   if (!hexToRgbTuple(trimmed)) return '';
   return trimmed;
+}
+
+/**
+ * Strips ONLY hidden/NoView annotations or OFF-layer annotations (such as hidden yellow
+ * highlight annotations that PDF.js hides in the editor) while preserving all visible
+ * intentional annotations, red markings, underlines, inks, and borders.
+ */
+function stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs) {
+  try {
+    const outAnnots = outPage.node.lookup(PDFName.of('Annots'));
+    const srcAnnots = srcPage?.node?.lookup(PDFName.of('Annots'));
+    if (!(outAnnots instanceof PDFArray)) return;
+
+    const kept = [];
+    let removedAny = false;
+
+    for (let i = 0; i < outAnnots.size(); i++) {
+      const refOrDict = outAnnots.get(i);
+      const dict = outAnnots.lookup(i);
+      const srcDict = srcAnnots instanceof PDFArray && i < srcAnnots.size() ? srcAnnots.lookup(i) : dict;
+      if (!(dict instanceof PDFDict)) {
+        kept.push(refOrDict);
+        continue;
+      }
+
+      const flagsObj = dict.lookup(PDFName.of('F'));
+      const flags = typeof flagsObj?.asNumber === 'function' ? flagsObj.asNumber() : 0;
+      const isHiddenFlag = (flags & 2) !== 0 || (flags & 32) !== 0;
+
+      const srcOcRef = srcDict instanceof PDFDict ? srcDict.get(PDFName.of('OC')) : null;
+      const isHiddenOcg = srcOcRef && hiddenOcgRefs?.has(srcOcRef.toString());
+
+      const subtype = dict.lookup(PDFName.of('Subtype'));
+      const subtypeStr = subtype instanceof PDFName ? subtype.asString() : '';
+
+      let isEmptyYellowHighlight = false;
+      if (subtypeStr === '/Highlight') {
+        const ap = dict.lookup(PDFName.of('AP'));
+        const cArr = dict.lookup(PDFName.of('C'));
+        const isYellow =
+          cArr instanceof PDFArray &&
+          cArr.size() === 3 &&
+          (cArr.lookup(0)?.asNumber?.() ?? 0) > 0.7 &&
+          (cArr.lookup(1)?.asNumber?.() ?? 0) > 0.7 &&
+          (cArr.lookup(2)?.asNumber?.() ?? 1) < 0.45;
+        if (isYellow && !(ap instanceof PDFDict)) {
+          isEmptyYellowHighlight = true;
+        }
+      }
+
+      if (isHiddenFlag || isHiddenOcg || isEmptyYellowHighlight) {
+        removedAny = true;
+      } else {
+        kept.push(refOrDict);
+      }
+    }
+
+    if (removedAny) {
+      if (kept.length === 0) {
+        outPage.node.delete(PDFName.of('Annots'));
+      } else {
+        const nextArr = outPage.doc.context.obj(kept);
+        outPage.node.set(PDFName.of('Annots'), nextArr);
+      }
+    }
+  } catch {
+    // ignore malformed Annots
+  }
 }
 
 async function dataUrlToBytesAndMime(dataUrl) {
@@ -281,6 +349,7 @@ function roundedRectSvgPath(w, h, rx, ry) {
 export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetadataMap }) {
   const srcDoc = await PDFDocument.load(originalPdfBytes, { ignoreEncryption: true });
   const outDoc = await PDFDocument.create();
+  const hiddenOcgRefs = getHiddenOcgRefSet(srcDoc);
 
   // Pre-embed all standard font variants so styled wrapping can query synchronously
   const fontCache = {};
@@ -342,6 +411,9 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
     const meta = pageSpec.isBlank ? null : pageMetadataMap[pageSpec.sourcePageIndex];
 
     if (!pageSpec.isBlank && meta) {
+      const srcPage = srcDoc.getPage(pageSpec.sourcePageIndex);
+      const hiddenPropNames = getHiddenPropertyNamesForPage(srcPage.node, hiddenOcgRefs);
+      stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs);
       const removedTextIds = new Set(pageSpec.removedTextIds || []);
       const removedImageIds = new Set(pageSpec.removedImageIds || []);
 
@@ -358,6 +430,8 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
       const streamRes = editPageContentStream(outDoc, outPage, {
         removedRawTextItems: removedRawItems,
         removedImages,
+        hiddenOcgRefs,
+        hiddenPropNames,
       });
 
       stats.streamRemovedText += streamRes.matchedTextCount;
@@ -369,9 +443,9 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         const bgColor = hexToRgbTuple(block?.bgSampleColor || '#ffffff') || rgb(1, 1, 1);
         outPage.drawRectangle({
           x: Math.max(0, fallbackText.pdfX - 1),
-          y: Math.max(0, fallbackText.pdfY - fallbackText.pdfFontSize * 0.25),
+          y: Math.max(0, fallbackText.pdfY - fallbackText.pdfFontSize * 0.08),
           width: fallbackText.pdfWidth + 3,
-          height: fallbackText.pdfFontSize * 1.15,
+          height: fallbackText.pdfFontSize * 1.02,
           color: bgColor,
         });
       }
@@ -392,10 +466,12 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
 
     const fabricObjects = pageSpec.fabricJson?.objects || [];
     for (const obj of fabricObjects) {
+      if (obj.visible === false) continue;
       const scaleX = obj.scaleX ?? 1;
       const scaleY = obj.scaleY ?? 1;
       const angle = obj.angle ?? 0;
       const opacity = obj.opacity ?? 1;
+      if (opacity <= 0.01) continue;
 
       if (obj.type === 'textbox' || obj.type === 'i-text' || obj.type === 'text') {
         const baseFontSize = (obj.fontSize || 16) * scaleY;
@@ -601,6 +677,7 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
       } else if (obj.type === 'rect') {
         const w = (obj.width || 0) * scaleX;
         const h = (obj.height || 0) * scaleY;
+        if (obj.nexKind === 'highlight' && (w < 4 || h < 4)) continue;
         const left = obj.left || 0;
         const top = obj.top || 0;
         const fillCol = hexToRgbTuple(obj.fill);

@@ -50,12 +50,15 @@ function sampleCanvasBgAndFgColor(canvas, left, top, width, height, scale) {
       ctx.getImageData(sx, syBot, 1, 1).data,
       ctx.getImageData(sx2, syBot, 1, 1).data,
     ];
-    // Prefer neutral near-white paper corner if present so adjacent yellow/colored borders never tint bgColor
-    const whiteCorner = samples.find((s) => s[0] >= 240 && s[1] >= 240 && s[2] >= 240);
+    // Prefer neutral near-white paper corner (highest min(R,G,B)) so adjacent yellow/colored graphics never tint bgColor
+    const neutralCorner = [...samples].sort(
+      (a, b) => Math.min(b[0], b[1], b[2]) - Math.min(a[0], a[1], a[2])
+    )[0];
     const median = (idx) => samples.map((s) => s[idx]).sort((a, b) => a - b)[1];
-    const bgR = whiteCorner ? whiteCorner[0] : median(0);
-    const bgG = whiteCorner ? whiteCorner[1] : median(1);
-    const bgB = whiteCorner ? whiteCorner[2] : median(2);
+    const useNeutral = neutralCorner && Math.min(neutralCorner[0], neutralCorner[1], neutralCorner[2]) >= 225;
+    const bgR = useNeutral ? neutralCorner[0] : median(0);
+    const bgG = useNeutral ? neutralCorner[1] : median(1);
+    const bgB = useNeutral ? neutralCorner[2] : median(2);
     const bgColor = rgbToHex(bgR, bgG, bgB);
 
     const xStart = Math.max(0, Math.floor(left * mult));
@@ -279,10 +282,35 @@ export default function PdfPageCanvas({
   visualMetaRef.current = visualMeta;
   removedTextIdsRef.current = pageSpec.removedTextIds || [];
 
+  const sanitizeCanvasObjectsForExport = (fc) => {
+    if (!fc) return { version: '5.3.0', objects: [] };
+    fc.getObjects().forEach((obj) => {
+      if (obj.type === 'textbox' || obj.type === 'i-text' || obj.type === 'text') {
+        if (obj.backgroundColor) obj.set('backgroundColor', '');
+        if (!obj.nexHighlightApplied && obj.textBackgroundColor) {
+          obj.set('textBackgroundColor', '');
+        }
+        if (obj.styles && typeof obj.styles === 'object') {
+          for (const lineKey of Object.keys(obj.styles)) {
+            const lineMap = obj.styles[lineKey];
+            if (!lineMap) continue;
+            for (const charKey of Object.keys(lineMap)) {
+              const st = lineMap[charKey];
+              if (st && st.textBackgroundColor && st.nexHighlightApplied !== true && !obj.nexHighlightApplied) {
+                delete st.textBackgroundColor;
+              }
+            }
+          }
+        }
+      }
+    });
+    return fc.toJSON(CUSTOM_PROPS);
+  };
+
   const commitFabricChanges = (extraPatch = {}) => {
     const fc = fabricRef.current;
     if (!fc) return;
-    const json = fc.toJSON(CUSTOM_PROPS);
+    const json = sanitizeCanvasObjectsForExport(fc);
     const jsonStr = JSON.stringify(json);
     lastJsonRef.current = jsonStr;
     onCommitPageUpdate(pageSpec.id, {
@@ -880,6 +908,16 @@ export default function PdfPageCanvas({
     fc.on('mouse:up', handleMouseUp);
     fc.on('after:render', handleAfterRender);
 
+    const handleWindowMouseUp = () => {
+      const draft = dragDraftRef.current;
+      if (!draft) return;
+      dragDraftRef.current = null;
+      fc.remove(draft.obj);
+      fc.selection = true;
+      fc.renderAll();
+    };
+    window.addEventListener('mouseup', handleWindowMouseUp);
+
     const getActiveSelectionRange = (obj) => {
       if (obj.isEditing && (obj.selectionEnd ?? 0) > (obj.selectionStart ?? 0)) {
         return { start: obj.selectionStart, end: obj.selectionEnd };
@@ -891,6 +929,7 @@ export default function PdfPageCanvas({
     };
 
     registerPageApi(pageSpec.id, {
+      getJson: () => sanitizeCanvasObjectsForExport(fc),
       setTextSelectionRange: (start, end) => {
         const obj = fc.getActiveObject();
         if (!obj || (obj.type !== 'textbox' && obj.type !== 'i-text')) return;
@@ -1215,6 +1254,7 @@ export default function PdfPageCanvas({
     });
 
     return () => {
+      window.removeEventListener('mouseup', handleWindowMouseUp);
       registerPageApi(pageSpec.id, null);
       fc.dispose();
       fabricRef.current = null;

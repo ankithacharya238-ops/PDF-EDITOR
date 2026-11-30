@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { PDFDocument, StandardFonts, decodePDFRawStream, PDFRawStream, PDFArray, rgb } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts, decodePDFRawStream, PDFRawStream, PDFArray, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { editPageContentStream } from '../src/pdf/pdfStreamEditor.js';
 import { exportEditedPdf } from '../src/pdf/pdfExporter.js';
@@ -311,6 +311,94 @@ async function runTests() {
   assert.ok(parsed.pagesText[1].includes('BLANK_PAGE_CONTENT'), 'PDF.js must extract blank page text');
   assert.ok(parsed.pagesText[2].includes('SECOND_PAGE_INTACT'), 'PDF.js must extract page 3 original text');
   assert.ok(parsed.pagesText[2].includes('ROTATED_PAGE_NOTE'), 'PDF.js must extract text added on rotated page');
+
+  console.log('5. Testing hidden OFF-layer yellow highlights & NoView yellow /Highlight annotations are stripped while red markings are preserved...');
+  const hiddenDoc = await PDFDocument.create();
+  const hf = await hiddenDoc.embedFont(StandardFonts.Helvetica);
+  const hp = hiddenDoc.addPage([612, 792]);
+  hp.drawText('VISIBLE_TEXT', { x: 72, y: 700, size: 14, font: hf });
+  // Intentional red underline in content stream
+  hp.drawLine({ start: { x: 72, y: 694 }, end: { x: 170, y: 694 }, thickness: 2, color: rgb(0.95, 0.1, 0.1) });
+
+  // Hidden OCG layer containing a yellow rectangle in content stream
+  const ocgDict = hiddenDoc.context.obj({ Type: 'OCG', Name: 'HiddenYellowLayer' });
+  const ocgRef = hiddenDoc.context.register(ocgDict);
+  const ocProps = hiddenDoc.context.obj({
+    OCGs: [ocgRef],
+    D: { BaseState: 'ON', OFF: [ocgRef] },
+  });
+  hiddenDoc.catalog.set(PDFName.of('OCProperties'), ocProps);
+  hp.node.set(
+    PDFName.of('Resources'),
+    hiddenDoc.context.obj({
+      Font: hp.node.lookup(PDFName.of('Resources')).lookup(PDFName.of('Font')),
+      Properties: { L0: ocgRef },
+    })
+  );
+  const hiddenStream = hiddenDoc.context.flateStream(
+    Buffer.from('q /OC /L0 BDC 1 1 0 rg 72 680 120 18 re f EMC Q\n', 'latin1')
+  );
+  const existingContents = hp.node.Contents();
+  const prevRefs = existingContents instanceof PDFArray
+    ? Array.from({ length: existingContents.size() }, (_, idx) => existingContents.get(idx))
+    : [existingContents];
+  hp.node.set(
+    PDFName.of('Contents'),
+    hiddenDoc.context.obj([...prevRefs, hiddenDoc.context.register(hiddenStream)])
+  );
+
+  // Hidden NoView yellow Highlight annotation + Intentional visible Red Underline annotation
+  const hiddenYellowAnnot = hiddenDoc.context.register(
+    hiddenDoc.context.obj({
+      Type: 'Annot',
+      Subtype: 'Highlight',
+      Rect: [70, 695, 160, 718],
+      QuadPoints: [70, 718, 160, 718, 70, 695, 160, 695],
+      C: [1, 1, 0],
+      F: 32, // NoView
+    })
+  );
+  const redUnderlineAnnot = hiddenDoc.context.register(
+    hiddenDoc.context.obj({
+      Type: 'Annot',
+      Subtype: 'Underline',
+      Rect: [70, 695, 160, 718],
+      QuadPoints: [70, 718, 160, 718, 70, 695, 160, 695],
+      C: [1, 0, 0],
+      F: 4,
+    })
+  );
+  hp.node.set(PDFName.of('Annots'), hiddenDoc.context.obj([hiddenYellowAnnot, redUnderlineAnnot]));
+
+  const hiddenBytes = await hiddenDoc.save();
+  const { bytes: cleanExportBytes } = await exportEditedPdf({
+    originalPdfBytes: hiddenBytes,
+    pagesState: [
+      {
+        id: 'hp1',
+        isBlank: false,
+        sourcePageIndex: 0,
+        width: 612,
+        height: 792,
+        rotationDelta: 0,
+        removedTextIds: [],
+        removedImageIds: [],
+        fabricJson: { version: '5.3.0', objects: [] },
+      },
+    ],
+    pageMetadataMap: { 0: { width: 612, height: 792, textBlocks: [], images: [] } },
+  });
+
+  const reloadedClean = await PDFDocument.load(cleanExportBytes);
+  const cleanPage = reloadedClean.getPage(0);
+  const cleanStream = decodeAllPageStreams(cleanPage);
+  assert.ok(!cleanStream.includes('1 1 0 rg'), 'Hidden OFF-layer yellow fill must be stripped on export');
+  assert.ok(/0\.95\d*\s+0\.1\d*\s+0\.1\d*\s+RG/.test(cleanStream), 'Intentional red line marking must remain preserved');
+
+  const outAnnots = cleanPage.node.lookup(PDFName.of('Annots'));
+  assert.ok(outAnnots instanceof PDFArray && outAnnots.size() === 1, 'Only intentional red annotation should remain');
+  const keptAnnot = outAnnots.lookup(0);
+  assert.equal(keptAnnot.lookup(PDFName.of('Subtype')).asString(), '/Underline', 'Red underline annotation must be preserved');
 
   console.log('All NexPDF end-to-end engine + PDF.js round-trip tests passed:', stats);
 }

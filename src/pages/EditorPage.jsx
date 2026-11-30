@@ -346,12 +346,16 @@ export default function EditorPage({
   const handleExportPdf = async () => {
     setIsExporting(true);
     try {
-      // Exit any active text editing/browser selection state before exporting
+      // Exit any active text editing/selection state and capture live canvas JSON synchronously
       Object.values(pageApisRef.current).forEach((api) => api?.clearSelection?.());
+      const livePagesState = pagesState.map((p) => {
+        const liveJson = pageApisRef.current[p.id]?.getJson?.();
+        return liveJson ? { ...p, fabricJson: liveJson } : p;
+      });
 
       const { bytes, stats } = await exportEditedPdf({
         originalPdfBytes: pdfBytes,
-        pagesState,
+        pagesState: livePagesState,
         pageMetadataMap,
       });
 
