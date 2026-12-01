@@ -39,8 +39,11 @@ export function spliceFabricTextPreservingStyles(obj, start, end, replacement) {
     }
   }
 
-  // Inherit style from the first replaced character so formatting never resets
-  const inheritedStyle = flatStyles[start] ? { ...flatStyles[start] } : null;
+  // Inherit style from the replaced character or preceding character so formatting never resets
+  const inheritedStyle =
+    flatStyles[start] || flatStyles[Math.max(0, start - 1)]
+      ? { ...(flatStyles[start] || flatStyles[Math.max(0, start - 1)]) }
+      : null;
   const insertedStyles = Array.from({ length: replacement.length }, () =>
     inheritedStyle ? { ...inheritedStyle } : null
   );

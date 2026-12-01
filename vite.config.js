@@ -5,7 +5,7 @@ export default defineConfig({
   base: './',
   plugins: [react()],
   optimizeDeps: {
-    include: ['pdfjs-dist', 'pdf-lib', 'fabric', 'three', 'pako', 'idb'],
+    include: ['pdfjs-dist', 'pdf-lib', '@pdf-lib/fontkit', 'fabric', 'three', 'pako', 'idb'],
   },
   build: {
     target: 'esnext',
@@ -13,7 +13,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           pdfjs: ['pdfjs-dist'],
-          pdflib: ['pdf-lib', 'pako'],
+          pdflib: ['pdf-lib', '@pdf-lib/fontkit', 'pako'],
           fabric: ['fabric'],
           three: ['three'],
           motion: ['framer-motion'],

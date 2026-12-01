@@ -1,5 +1,6 @@
-import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, StandardFonts, degrees, rgb, LineCapStyle } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, degrees, rgb, LineCapStyle } from 'pdf-lib';
 import { resolveFontOption } from '../config/editorConfig.js';
+import { prepareDocumentFonts } from './fontLoader.js';
 import { editPageContentStream, getHiddenOcgRefSet, getHiddenPropertyNamesForPage, isOcDictHidden } from './pdfStreamEditor.js';
 
 function finiteNum(value, fallback = 0) {
@@ -304,6 +305,25 @@ function sanitizeWinAnsi(text = '') {
     .replace(/[^\x0A\x20-\xFF\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC\u201A\u201E\u2020\u2021\u2026\u2030\u2039\u203A\u20AC\u2122]/g, '?');
 }
 
+function sanitizeTextForFont(text = '', isTrueType = false) {
+  if (isTrueType) {
+    return String(text ?? '')
+      .replace(/\t/g, ' ')
+      .replace(/\r/g, '')
+      .replace(/\u00A0/g, ' ')
+      .replace(/[\u00AD\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\uFB00/g, 'ff')
+      .replace(/\uFB01/g, 'fi')
+      .replace(/\uFB02/g, 'fl')
+      .replace(/\uFB03/g, 'ffi')
+      .replace(/\uFB04/g, 'ffl')
+      .replace(/\u2192/g, '->')
+      .replace(/\u2190/g, '<-')
+      .replace(SAFE_WINANSI_CONTROL, ' ');
+  }
+  return sanitizeWinAnsi(text);
+}
+
 function measureCharSafe(font, ch, fontSize) {
   if (!ch) return { ch: '', w: 0 };
   const safeSize = positiveNum(fontSize, 12, 0.5);
@@ -361,6 +381,8 @@ function buildCharStyleLookup(obj) {
     }
   }
 
+  const baseObjFontId = obj.nexFontId || (obj.fontFamily ? resolveFontOption(obj.fontFamily).id : 'Helvetica');
+
   return (charIdx) => {
     const st = perChar[charIdx] || {};
     const scaleY = positiveNum(Math.abs(finiteNum(obj.scaleY, 1)), 1, 0.01);
@@ -369,7 +391,7 @@ function buildCharStyleLookup(obj) {
     const fontStyle = st.fontStyle ?? obj.fontStyle ?? 'normal';
     const isBold = fontWeight === 'bold' || Number(fontWeight) >= 600;
     const isItalic = fontStyle === 'italic';
-    const fontId = st.nexFontId || (st.fontFamily ? resolveFontOption(st.fontFamily).id : obj.nexFontId || 'Helvetica');
+    const fontId = st.nexFontId || (st.fontFamily ? resolveFontOption(st.fontFamily).id : baseObjFontId);
 
     const rawHighlight =
       st.nexHighlightApplied === false
@@ -392,7 +414,7 @@ function buildCharStyleLookup(obj) {
   };
 }
 
-function wrapStyledTextToWidth(text, getCharStyle, getPdfFontSync, maxWidth, charSpacingPt = 0) {
+function wrapStyledTextToWidth(text, getCharStyle, getPdfFontInfoSync, maxWidth, charSpacingPt = 0) {
   const lines = [];
   let cursor = 0;
   const paragraphs = (text || '').split('\n');
@@ -416,9 +438,9 @@ function wrapStyledTextToWidth(text, getCharStyle, getPdfFontSync, maxWidth, cha
       while (end < para.length && (para[end] === ' ' || para[end] === '\t') === isSpace) end++;
       const chars = [];
       for (let k = pos; k < end; k++) {
-        const sanitized = sanitizeWinAnsi(para[k]);
         const style = getCharStyle(cursor + k);
-        const font = getPdfFontSync(style.fontId, style.isBold, style.isItalic);
+        const { font, isTrueType } = getPdfFontInfoSync(style.fontId, style.isBold, style.isItalic);
+        const sanitized = sanitizeTextForFont(para[k], isTrueType);
         const { ch, w: rawW } = measureCharSafe(font, sanitized, style.fontSize);
         const w = ch ? rawW + safeSpacing : 0;
         chars.push({ ch, style, font, w });
@@ -522,32 +544,8 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
   const outDoc = await PDFDocument.create();
   const hiddenOcgRefs = getHiddenOcgRefSet(srcDoc);
 
-  // Pre-embed all standard font variants so styled wrapping can query synchronously
-  const fontCache = {};
-  const allStdFonts = [
-    StandardFonts.Helvetica,
-    StandardFonts.HelveticaBold,
-    StandardFonts.HelveticaOblique,
-    StandardFonts.HelveticaBoldOblique,
-    StandardFonts.TimesRoman,
-    StandardFonts.TimesRomanBold,
-    StandardFonts.TimesRomanItalic,
-    StandardFonts.TimesRomanBoldItalic,
-    StandardFonts.Courier,
-    StandardFonts.CourierBold,
-    StandardFonts.CourierOblique,
-    StandardFonts.CourierBoldOblique,
-  ];
-  for (const sf of allStdFonts) {
-    fontCache[sf] = await outDoc.embedFont(sf);
-  }
-
-  const getPdfFontSync = (fontId = 'Helvetica', isBold = false, isItalic = false) => {
-    const def = resolveFontOption(fontId);
-    const variant = getFontVariantKey(isBold, isItalic);
-    const stdFont = def.pdfStandard[variant] || StandardFonts.Helvetica;
-    return fontCache[stdFont];
-  };
+  // Embed real TrueType font subsets via fontkit (with StandardFonts fallback if offline/missing)
+  const { getPdfFontInfoSync } = await prepareDocumentFonts(outDoc, pagesState);
 
   const stats = {
     totalPages: pagesState.length,
@@ -705,7 +703,7 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         const lines = wrapStyledTextToWidth(
           obj.text || '',
           getCharStyle,
-          getPdfFontSync,
+          getPdfFontInfoSync,
           boxWidth,
           charSpacingPt
         );

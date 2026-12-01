@@ -61,7 +61,7 @@ export const FONT_OPTIONS = [
     label: 'Arial',
     category: 'sans-serif',
     tags: ['sans-serif', 'clean', 'classic'],
-    cssFamily: 'Arial, "Helvetica Neue", Helvetica, sans-serif',
+    cssFamily: 'Arial, "Arimo", "Helvetica Neue", Helvetica, sans-serif',
     pdfStandard: SANS_PDF,
   },
   {
@@ -69,7 +69,7 @@ export const FONT_OPTIONS = [
     label: 'Helvetica',
     category: 'sans-serif',
     tags: ['sans-serif', 'swiss', 'minimalist'],
-    cssFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif',
+    cssFamily: '"Helvetica Neue", Helvetica, Arial, "Arimo", sans-serif',
     pdfStandard: SANS_PDF,
   },
   {
@@ -153,7 +153,7 @@ export const FONT_OPTIONS = [
     label: 'Times New Roman',
     category: 'serif',
     tags: ['serif', 'classic', 'formal'],
-    cssFamily: '"Times New Roman", Times, serif',
+    cssFamily: '"Times New Roman", "Tinos", Times, serif',
     pdfStandard: SERIF_PDF,
   },
   {
@@ -211,7 +211,7 @@ export const FONT_OPTIONS = [
     label: 'Courier New',
     category: 'monospace',
     tags: ['monospace', 'typewriter'],
-    cssFamily: '"Courier New", Courier, monospace',
+    cssFamily: '"Courier New", "Cousine", Courier, monospace',
     pdfStandard: MONO_PDF,
   },
   {
@@ -348,10 +348,13 @@ export function resolveFontOption(fontIdOrName = 'Helvetica') {
   );
   if (exact) return exact;
 
-  if (primaryName === 'times' || lower.startsWith('times') || primaryName.includes('times')) {
+  if (primaryName === 'times' || primaryName === 'tinos' || lower.startsWith('times') || primaryName.includes('times')) {
     return FONT_OPTIONS.find((f) => f.id === 'Times New Roman') || FONT_OPTIONS[1];
   }
-  if (primaryName === 'courier' || lower.startsWith('courier') || primaryName.includes('courier')) {
+  if (primaryName === 'arimo') {
+    return FONT_OPTIONS.find((f) => f.id === 'Arial') || FONT_OPTIONS[0];
+  }
+  if (primaryName === 'courier' || primaryName === 'cousine' || lower.startsWith('courier') || primaryName.includes('courier')) {
     return FONT_OPTIONS.find((f) => f.id === 'Courier New') || FONT_OPTIONS[1];
   }
   const partial = FONT_OPTIONS.find(

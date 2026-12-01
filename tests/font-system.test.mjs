@@ -295,12 +295,96 @@ async function runFontTests() {
   await mfOutP1.getOperatorList();
   const mfOutTc = await mfOutP1.getTextContent();
   const editedTimes = mfOutTc.items.find((it) => it.str.includes('Edited Times New Roman'));
-  const editedCourier = mfOutTc.items.find((it) => it.str.includes('Edited Courier'));
-  assert.ok(editedTimes && editedCourier);
+  const editedCourier = mfOutTc.items.find((it) => it.str.includes('Courier'));
+  const mfOutAllText = mfOutTc.items.map((it) => it.str).join('');
+  assert.ok(editedTimes && editedCourier && mfOutAllText.includes('Edited Courier 10.5pt'));
   assert.equal(Math.round(editedTimes.transform[0] * 100) / 100, 13.5);
   assert.equal(Math.round(editedCourier.transform[0] * 100) / 100, 10.5);
-  assert.ok(/Times/i.test(mfOutP1.commonObjs.get(editedTimes.fontName)?.name || ''));
-  assert.ok(/Courier/i.test(mfOutP1.commonObjs.get(editedCourier.fontName)?.name || ''));
+  const editedTimesName = mfOutP1.commonObjs.get(editedTimes.fontName)?.name || '';
+  const editedCourierName = mfOutP1.commonObjs.get(editedCourier.fontName)?.name || '';
+  assert.equal(guessFontInfo(editedTimesName).mappedFamily, 'Times New Roman');
+  assert.equal(guessFontInfo(editedCourierName).mappedFamily, 'Courier New');
+
+  console.log('7. Verifying real TrueType font subset embedding for Times New Roman & numbers 2025 - 2026 / 0123456789...');
+  const { PDFName, PDFDict } = await import('pdf-lib');
+  const numDoc = await PDFDocument.create();
+  numDoc.addPage([612, 792]);
+  const numBase = await numDoc.save();
+
+  const { bytes: numExported } = await exportEditedPdf({
+    originalPdfBytes: numBase,
+    pagesState: [
+      {
+        id: 'np1',
+        isBlank: false,
+        sourcePageIndex: 0,
+        width: 612,
+        height: 792,
+        rotationDelta: 0,
+        removedTextIds: [],
+        removedImageIds: [],
+        fabricJson: {
+          version: '5.3.0',
+          objects: [
+            {
+              type: 'textbox',
+              left: 60,
+              top: 80,
+              width: 360,
+              fontSize: 16,
+              fontFamily: resolveFontOption('Times New Roman').cssFamily,
+              nexFontId: 'Times New Roman',
+              fontWeight: '400',
+              fontStyle: 'normal',
+              fill: '#0f172a',
+              text: 'Session 2025 - 2026 (0123456789) – Report!',
+            },
+            {
+              type: 'textbox',
+              left: 60,
+              top: 130,
+              width: 360,
+              fontSize: 14,
+              fontFamily: resolveFontOption('Roboto').cssFamily,
+              nexFontId: 'Roboto',
+              fontWeight: '700',
+              fontStyle: 'normal',
+              fill: '#1e293b',
+              text: 'Roboto Bold 2025 - 2026',
+            },
+          ],
+        },
+      },
+    ],
+    pageMetadataMap: { 0: { width: 612, height: 792, textBlocks: [], images: [] } },
+  });
+
+  const numPdf = await PDFDocument.load(numExported);
+  const numFontDict = numPdf.getPage(0).node.Resources().lookup(PDFName.of('Font'));
+  const embeddedFontNames = [];
+  for (const [k] of numFontDict.entries()) {
+    const fDict = numFontDict.lookup(k);
+    if (fDict instanceof PDFDict) {
+      const subtype = fDict.lookup(PDFName.of('Subtype'))?.toString();
+      const baseFont = fDict.lookup(PDFName.of('BaseFont'))?.toString() || '';
+      if (subtype === '/Type0') embeddedFontNames.push(baseFont);
+    }
+  }
+  assert.ok(embeddedFontNames.some((n) => /Tinos/i.test(n)), `Expected embedded Tinos (Times New Roman) Type0 subset, got: ${embeddedFontNames.join(', ')}`);
+  assert.ok(embeddedFontNames.some((n) => /Roboto/i.test(n)), `Expected embedded Roboto Type0 subset, got: ${embeddedFontNames.join(', ')}`);
+
+  const numParsed = await pdfjsLib.getDocument({ data: numExported.slice(), verbosity: 0 }).promise;
+  const numP1 = await numParsed.getPage(1);
+  await numP1.getOperatorList();
+  const numTc = await numP1.getTextContent();
+  const numItems = numTc.items.filter((it) => it.str.includes('2025'));
+  assert.ok(numItems.length >= 2, 'Expected exported text items containing 2025');
+  const timesNumItem = numTc.items.find((it) => it.str.includes('Session') || it.str.includes('0123456789'));
+  assert.ok(timesNumItem, 'Expected Times New Roman numeric string in exported PDF');
+  assert.equal(guessFontInfo(numP1.commonObjs.get(timesNumItem.fontName)?.name || '').mappedFamily, 'Times New Roman');
+  const fullNumText = numTc.items.map((it) => it.str).join('');
+  assert.ok(fullNumText.includes('2025 - 2026'), 'Numbers 2025 - 2026 must be preserved');
+  assert.ok(fullNumText.includes('0123456789'), 'All digits 0-9 must be preserved');
 
   console.log(`All font library (${FONT_OPTIONS.length} fonts), sharpening, formatting preservation, and PDF export tests passed!`);
 }

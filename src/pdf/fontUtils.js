@@ -18,7 +18,7 @@ export function guessFontInfo(rawFontName = '', fallbackMeta = {}) {
     (!/helvetica|arial|times|courier|sans|serif|mono/.test(lower) && rawFontName.length > 0);
 
   let mappedFamily = '';
-  if (/arial|liberation\s*sans|nimbus\s*sans/.test(lower)) mappedFamily = 'Arial';
+  if (/arial|arimo|liberation\s*sans|nimbus\s*sans/.test(lower)) mappedFamily = 'Arial';
   else if (/calibri|carlito|segoe\s*ui|aptos|helvetica/.test(lower)) mappedFamily = 'Helvetica';
   else if (/roboto\s*mono|robotomono/.test(lower)) mappedFamily = 'Roboto Mono';
   else if (/roboto/.test(lower)) mappedFamily = 'Roboto';
@@ -44,7 +44,7 @@ export function guessFontInfo(rawFontName = '', fallbackMeta = {}) {
   else if (/cinzel/.test(lower)) mappedFamily = 'Cinzel';
   else if (/jetbrains/.test(lower)) mappedFamily = 'JetBrains Mono';
   else if (/fira\s*code|firacode/.test(lower)) mappedFamily = 'Fira Code';
-  else if (/courier|consolas|menlo|monaco|dejavu\s*sans\s*mono|liberation\s*mono|inconsolata/.test(lower)) mappedFamily = 'Courier New';
+  else if (/courier|cousine|consolas|menlo|monaco|dejavu\s*sans\s*mono|liberation\s*mono|inconsolata/.test(lower)) mappedFamily = 'Courier New';
   else if (/caveat/.test(lower)) mappedFamily = 'Caveat';
   else if (/dancing/.test(lower)) mappedFamily = 'Dancing Script';
   else if (/pacifico/.test(lower)) mappedFamily = 'Pacifico';

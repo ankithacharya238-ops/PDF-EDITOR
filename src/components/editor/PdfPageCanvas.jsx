@@ -775,6 +775,20 @@ export default function PdfPageCanvas({
 
     const handleTextChanged = () => {
       if (isInternalSyncRef.current) return;
+      const active = fc.getActiveObject();
+      if (active && (active.type === 'textbox' || active.type === 'i-text') && active.styles) {
+        if (!active.nexFontId && active.fontFamily) {
+          active.nexFontId = resolveFontOption(active.fontFamily).id;
+        }
+        for (const lineMap of Object.values(active.styles)) {
+          if (!lineMap || typeof lineMap !== 'object') continue;
+          for (const st of Object.values(lineMap)) {
+            if (st && st.fontFamily && !st.nexFontId) {
+              st.nexFontId = resolveFontOption(st.fontFamily).id;
+            }
+          }
+        }
+      }
       notifySelection();
       commitFabricChanges();
     };
@@ -1262,7 +1276,11 @@ export default function PdfPageCanvas({
           selectivePatch.nexHighlightApplied = Boolean(selectivePatch.textBackgroundColor);
         }
 
-        if (selRange && Object.keys(selectivePatch).length > 0 && nextPatch.text === undefined) {
+        const textLen = (obj.text || '').length;
+        const isPartialSelection =
+          selRange && (selRange.start > 0 || selRange.end < textLen) && textLen > 0;
+
+        if (isPartialSelection && Object.keys(selectivePatch).length > 0 && nextPatch.text === undefined) {
           obj.setSelectionStyles(selectivePatch, selRange.start, selRange.end);
           for (const k of charStyleKeys) delete nextPatch[k];
           if (Object.keys(nextPatch).length > 0) {
