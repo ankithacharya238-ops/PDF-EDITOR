@@ -344,13 +344,34 @@ export default function EditorPage({
   };
 
   const handleExportPdf = async () => {
+    if (!pdfBytes || pdfBytes.byteLength === 0) {
+      onToast('Export error: PDF binary data is unavailable. Please re-upload the document.', 'error', 5000);
+      return;
+    }
+    if (!Array.isArray(pagesState) || pagesState.length === 0) {
+      onToast('Export error: No pages found in the document.', 'error', 5000);
+      return;
+    }
+
     setIsExporting(true);
     try {
       // Exit any active text editing/selection state and capture live canvas JSON synchronously
-      Object.values(pageApisRef.current).forEach((api) => api?.clearSelection?.());
+      // without mutating existing editor history/progress if export fails.
+      Object.values(pageApisRef.current).forEach((api) => {
+        try {
+          api?.clearSelection?.();
+        } catch {
+          // ignore cleanup edge cases
+        }
+      });
+
       const livePagesState = pagesState.map((p) => {
-        const liveJson = pageApisRef.current[p.id]?.getJson?.();
-        return liveJson ? { ...p, fabricJson: liveJson } : p;
+        try {
+          const liveJson = pageApisRef.current[p.id]?.getJson?.();
+          return liveJson ? { ...p, fabricJson: liveJson } : p;
+        } catch {
+          return p;
+        }
       });
 
       const { bytes, stats } = await exportEditedPdf({
@@ -359,16 +380,23 @@ export default function EditorPage({
         pageMetadataMap,
       });
 
+      if (!bytes || bytes.byteLength === 0) {
+        throw new Error('Generated PDF output was empty');
+      }
+
       const blob = new Blob([bytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
-      const cleanBase = (docName || 'document').replace(/\.pdf$/i, '');
+      const cleanBase = (docName || 'document').replace(/\.pdf$/i, '') || 'document';
       const a = document.createElement('a');
       a.href = url;
       a.download = `${cleanBase}_edited.pdf`;
+      a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 15000);
 
       onToast(
         `Exported PDF (${stats.totalPages} pages, ${stats.streamRemovedText} stream text edits, ${stats.drawnObjects} objects)`,
@@ -377,7 +405,8 @@ export default function EditorPage({
       );
     } catch (err) {
       console.error('Export failed:', err);
-      onToast(`Export error: ${err.message || 'Could not compile PDF'}`, 'error');
+      const reason = err?.message || 'Could not compile PDF';
+      onToast(`Export error: ${reason}. Your edits are still preserved.`, 'error', 6000);
     } finally {
       setIsExporting(false);
     }

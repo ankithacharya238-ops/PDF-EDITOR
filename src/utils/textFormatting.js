@@ -68,6 +68,19 @@ export function spliceFabricTextPreservingStyles(obj, start, end, replacement) {
 
   obj.styles = rebuiltStyles;
   obj.set({ text: newText, dirty: true });
+  if (typeof obj.initDimensions === 'function') {
+    obj.initDimensions();
+  }
+  if (obj.isEditing) {
+    const caret = Math.min(newText.length, Math.max(0, start + replacement.length));
+    obj.selectionStart = caret;
+    obj.selectionEnd = caret;
+    if (obj.hiddenTextarea) {
+      obj.hiddenTextarea.value = newText;
+      obj.hiddenTextarea.selectionStart = caret;
+      obj.hiddenTextarea.selectionEnd = caret;
+    }
+  }
 }
 
 /**

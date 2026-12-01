@@ -400,6 +400,116 @@ async function runTests() {
   const keptAnnot = outAnnots.lookup(0);
   assert.equal(keptAnnot.lookup(PDFName.of('Subtype')).asString(), '/Underline', 'Red underline annotation must be preserved');
 
+  console.log('6. Testing Form XObject dict integrity, WinAnsi-unsafe chars, { } braces, and NaN metric resilience...');
+  const formDoc = await PDFDocument.create();
+  const fFont = await formDoc.embedFont(StandardFonts.Helvetica);
+  const fResRef = formDoc.context.register(formDoc.context.obj({ Font: { F1: fFont.ref } }));
+  const formXObj = formDoc.context.flateStream(
+    Buffer.from('BT /F1 12 Tf 50 700 Td (FORM_REMOVE_TEXT) Tj ET\nBT /F1 12 Tf 50 660 Td (FORM_KEEP_TEXT) Tj ET', 'latin1'),
+    { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 612, 792], Resources: fResRef }
+  );
+  const formXObjRef = formDoc.context.register(formXObj);
+  const fp1 = formDoc.addPage([612, 792]);
+  fp1.node.Resources().set(PDFName.of('XObject'), formDoc.context.obj({ Fm1: formXObjRef }));
+  fp1.node.set(
+    PDFName.of('Contents'),
+    formDoc.context.register(formDoc.context.flateStream(Buffer.from('{ } q /Fm1 Do Q', 'latin1')))
+  );
+  const fp2 = formDoc.addPage([612, 792]);
+  fp2.drawText('Page two untouched', { x: 60, y: 700, size: 12, font: fFont });
+  const formBytes = await formDoc.save();
+
+  const { bytes: formOutBytes } = await exportEditedPdf({
+    originalPdfBytes: formBytes,
+    pagesState: [
+      {
+        id: 'fp1',
+        isBlank: false,
+        sourcePageIndex: 0,
+        width: 612,
+        height: 792,
+        rotationDelta: 0,
+        removedTextIds: ['fb0'],
+        removedImageIds: [],
+        fabricJson: {
+          version: '5.3.0',
+          objects: [
+            {
+              type: 'textbox',
+              left: 50,
+              top: 72,
+              width: 300,
+              fontSize: 12,
+              nexFontId: 'Roboto',
+              fill: '#0f172a',
+              text: 'Edited\twith\r\x7f\x81\x9d ﬁle → ﬂow 😀 & €',
+            },
+            {
+              type: 'rect',
+              left: 40,
+              top: 40,
+              width: NaN,
+              height: 20,
+              fill: '#ff0000',
+            },
+            {
+              type: 'path',
+              left: 50,
+              top: 120,
+              width: 40,
+              height: 40,
+              stroke: '#ef4444',
+              strokeWidth: 2,
+              path: [['m', 0, 0], ['l', 40, 20], ['l', NaN, 10]],
+            },
+          ],
+        },
+      },
+      {
+        id: 'fp2',
+        isBlank: false,
+        sourcePageIndex: 1,
+        width: 612,
+        height: 792,
+        rotationDelta: 0,
+        removedTextIds: [],
+        removedImageIds: [],
+        fabricJson: { version: '5.3.0', objects: [] },
+      },
+    ],
+    pageMetadataMap: {
+      0: {
+        width: 612,
+        height: 792,
+        textBlocks: [
+          {
+            id: 'fb0',
+            rawItems: [
+              { str: 'FORM_REMOVE_TEXT', pdfX: 50, pdfY: 700, pdfWidth: 120, pdfFontSize: 12 },
+            ],
+          },
+        ],
+        images: [],
+      },
+      1: { width: 612, height: 792, textBlocks: [], images: [] },
+    },
+  });
+
+  const checkFormDoc = await PDFDocument.load(formOutBytes);
+  const outFm1 = checkFormDoc.getPage(0).node.Resources().lookup(PDFName.of('XObject')).lookup(PDFName.of('Fm1'));
+  assert.equal(outFm1.dict.lookup(PDFName.of('Subtype'))?.toString(), '/Form', 'Modified Form XObject must keep /Subtype /Form');
+  assert.ok(outFm1.dict.lookup(PDFName.of('BBox')), 'Modified Form XObject must keep /BBox');
+  const formParsed = await extractPdfJsText(formOutBytes);
+  assert.equal(formParsed.numPages, 2, 'Exported multi-page Form XObject PDF must have 2 pages');
+  assert.ok(!formParsed.pagesText[0].includes('FORM_REMOVE_TEXT'), 'Removed Form XObject text must be gone');
+  assert.ok(formParsed.pagesText[0].includes('FORM_KEEP_TEXT'), 'Untouched Form XObject text must remain');
+  assert.ok(formParsed.pagesText[0].includes('file -> flow'), 'Ligatures & arrows must export cleanly without WinAnsi errors');
+
+  await assert.rejects(
+    () => exportEditedPdf({ originalPdfBytes: new Uint8Array(0), pagesState: [] }),
+    /missing or empty/i
+  );
+
   console.log('All NexPDF end-to-end engine + PDF.js round-trip tests passed:', stats);
 }
 

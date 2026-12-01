@@ -2,6 +2,16 @@ import { PDFArray, PDFDict, PDFDocument, PDFName, StandardFonts, degrees, rgb, L
 import { resolveFontOption } from '../config/editorConfig.js';
 import { editPageContentStream, getHiddenOcgRefSet, getHiddenPropertyNamesForPage } from './pdfStreamEditor.js';
 
+function finiteNum(value, fallback = 0) {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function positiveNum(value, fallback = 1, min = 0.01) {
+  const n = finiteNum(value, fallback);
+  return n >= min ? n : fallback;
+}
+
 function hexToRgbTuple(hex = '#0f172a') {
   if (!hex || typeof hex !== 'string') return null;
   let clean = hex.trim().toLowerCase();
@@ -116,9 +126,27 @@ function stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs) {
 }
 
 async function dataUrlToBytesAndMime(dataUrl) {
+  if (typeof dataUrl === 'string' && dataUrl.startsWith('data:')) {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx !== -1) {
+      const header = dataUrl.slice(5, commaIdx);
+      const mime = header.split(';')[0] || 'image/png';
+      const payload = dataUrl.slice(commaIdx + 1);
+      if (header.includes(';base64')) {
+        const binStr = atob(payload);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) {
+          bytes[i] = binStr.charCodeAt(i);
+        }
+        return { bytes, mime };
+      }
+      const decoded = decodeURIComponent(payload);
+      return { bytes: new TextEncoder().encode(decoded), mime };
+    }
+  }
   const res = await fetch(dataUrl);
   const buf = await res.arrayBuffer();
-  const mime = dataUrl.slice(5, dataUrl.indexOf(';'));
+  const mime = res.headers?.get('content-type') || 'image/png';
   return { bytes: new Uint8Array(buf), mime };
 }
 
@@ -127,10 +155,14 @@ async function convertWebpOrAnyToPngBytes(dataUrl) {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) return reject(new Error('Image has zero dimensions'));
       const c = document.createElement('canvas');
-      c.width = img.naturalWidth || img.width;
-      c.height = img.naturalHeight || img.height;
+      c.width = w;
+      c.height = h;
       const ctx = c.getContext('2d');
+      if (!ctx) return reject(new Error('Canvas context unavailable'));
       ctx.drawImage(img, 0, 0);
       c.toBlob(async (blob) => {
         if (!blob) return reject(new Error('PNG conversion failed'));
@@ -146,10 +178,20 @@ async function convertWebpOrAnyToPngBytes(dataUrl) {
 async function embedFabricImage(pdfDoc, src) {
   const { bytes, mime } = await dataUrlToBytesAndMime(src);
   if (mime === 'image/png') {
-    return pdfDoc.embedPng(bytes);
+    try {
+      return await pdfDoc.embedPng(bytes);
+    } catch {
+      const pngBytes = await convertWebpOrAnyToPngBytes(src);
+      return pdfDoc.embedPng(pngBytes);
+    }
   }
   if (mime === 'image/jpeg' || mime === 'image/jpg') {
-    return pdfDoc.embedJpg(bytes);
+    try {
+      return await pdfDoc.embedJpg(bytes);
+    } catch {
+      const pngBytes = await convertWebpOrAnyToPngBytes(src);
+      return pdfDoc.embedPng(pngBytes);
+    }
   }
   const pngBytes = await convertWebpOrAnyToPngBytes(src);
   return pdfDoc.embedPng(pngBytes);
@@ -162,14 +204,51 @@ function getFontVariantKey(isBold, isItalic) {
   return 'normal';
 }
 
+const SAFE_WINANSI_CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g;
+
 function sanitizeWinAnsi(text = '') {
-  return text
+  return String(text ?? '')
+    .replace(/\t/g, ' ')
+    .replace(/\r/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\uFB00/g, 'ff')
+    .replace(/\uFB01/g, 'fi')
+    .replace(/\uFB02/g, 'fl')
+    .replace(/\uFB03/g, 'ffi')
+    .replace(/\uFB04/g, 'ffl')
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/\u2014/g, '--')
-    .replace(/\u2013/g, '-')
-    .replace(/\u2022/g, '*')
-    .replace(/[^\x09\x0A\x0D\x20-\xFF]/g, '?');
+    .replace(/[\u2013\u2212]/g, '-')
+    .replace(/[\u2022\u25CF\u25AA\u2023\u2043\u2713\u2714]/g, '*')
+    .replace(/\u2192/g, '->')
+    .replace(/\u2190/g, '<-')
+    .replace(SAFE_WINANSI_CONTROL, ' ')
+    .replace(/[^\x0A\x20-\xFF\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC\u201A\u201E\u2020\u2021\u2026\u2030\u2039\u203A\u20AC\u2122]/g, '?');
+}
+
+function measureCharSafe(font, ch, fontSize) {
+  if (!ch) return { ch: '', w: 0 };
+  const safeSize = positiveNum(fontSize, 12, 0.5);
+  try {
+    return { ch, w: font.widthOfTextAtSize(ch, safeSize) };
+  } catch {
+    let safeStr = '';
+    for (const unit of ch) {
+      try {
+        font.widthOfTextAtSize(unit, safeSize);
+        safeStr += unit;
+      } catch {
+        safeStr += '?';
+      }
+    }
+    try {
+      return { ch: safeStr, w: font.widthOfTextAtSize(safeStr, safeSize) };
+    } catch {
+      return { ch: '?', w: font.widthOfTextAtSize('?', safeSize) };
+    }
+  }
 }
 
 /**
@@ -208,8 +287,8 @@ function buildCharStyleLookup(obj) {
 
   return (charIdx) => {
     const st = perChar[charIdx] || {};
-    const scaleY = obj.scaleY ?? 1;
-    const rawSize = st.fontSize || obj.fontSize || 16;
+    const scaleY = positiveNum(Math.abs(finiteNum(obj.scaleY, 1)), 1, 0.01);
+    const rawSize = positiveNum(st.fontSize ?? obj.fontSize, 16, 1);
     const fontWeight = st.fontWeight ?? obj.fontWeight ?? '400';
     const fontStyle = st.fontStyle ?? obj.fontStyle ?? 'normal';
     const isBold = fontWeight === 'bold' || Number(fontWeight) >= 600;
@@ -227,7 +306,7 @@ function buildCharStyleLookup(obj) {
 
     return {
       fontId,
-      fontSize: rawSize * scaleY,
+      fontSize: positiveNum(rawSize * scaleY, 16, 1),
       isBold,
       isItalic,
       underline: Boolean(st.underline !== undefined ? st.underline : obj.underline),
@@ -240,28 +319,32 @@ function buildCharStyleLookup(obj) {
 function wrapStyledTextToWidth(text, getCharStyle, getPdfFontSync, maxWidth, charSpacingPt = 0) {
   const lines = [];
   let cursor = 0;
-  const paragraphs = (text || '').split(/\r?\n/);
+  const paragraphs = (text || '').split('\n');
+  const safeMaxWidth = positiveNum(maxWidth, 240, 1);
+  const safeSpacing = finiteNum(charSpacingPt, 0);
 
   for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-    const para = paragraphs[pIdx];
+    const rawPara = paragraphs[pIdx];
+    const para = rawPara.endsWith('\r') ? rawPara.slice(0, -1) : rawPara;
     if (!para) {
       lines.push({ chars: [], isLastInPara: true });
-      cursor += 1;
+      cursor += rawPara.length + 1;
       continue;
     }
 
     const tokens = [];
     let pos = 0;
     while (pos < para.length) {
-      const isSpace = para[pos] === ' ';
+      const isSpace = para[pos] === ' ' || para[pos] === '\t';
       let end = pos + 1;
-      while (end < para.length && (para[end] === ' ') === isSpace) end++;
+      while (end < para.length && (para[end] === ' ' || para[end] === '\t') === isSpace) end++;
       const chars = [];
       for (let k = pos; k < end; k++) {
-        const ch = sanitizeWinAnsi(para[k]);
+        const sanitized = sanitizeWinAnsi(para[k]);
         const style = getCharStyle(cursor + k);
         const font = getPdfFontSync(style.fontId, style.isBold, style.isItalic);
-        const w = font.widthOfTextAtSize(ch, style.fontSize) + charSpacingPt;
+        const { ch, w: rawW } = measureCharSafe(font, sanitized, style.fontSize);
+        const w = ch ? rawW + safeSpacing : 0;
         chars.push({ ch, style, font, w });
       }
       tokens.push({ isSpace, chars, width: chars.reduce((a, c) => a + c.w, 0) });
@@ -272,7 +355,7 @@ function wrapStyledTextToWidth(text, getCharStyle, getPdfFontSync, maxWidth, cha
     let currentWidth = 0;
     for (const tok of tokens) {
       if (currentChars.length === 0 && tok.isSpace) continue;
-      if (currentWidth + tok.width <= maxWidth + 4 || currentChars.length === 0) {
+      if (currentWidth + tok.width <= safeMaxWidth + 4 || currentChars.length === 0) {
         currentChars.push(...tok.chars);
         currentWidth += tok.width;
       } else {
@@ -288,7 +371,7 @@ function wrapStyledTextToWidth(text, getCharStyle, getPdfFontSync, maxWidth, cha
     if (currentChars.length > 0) {
       lines.push({ chars: currentChars, isLastInPara: true });
     }
-    cursor += para.length + 1;
+    cursor += rawPara.length + 1;
   }
 
   return lines;
@@ -346,8 +429,20 @@ function roundedRectSvgPath(w, h, rx, ry) {
  * Exports the full edited PDF document using pdf-lib, preserving selective per-run
  * typography, inline text highlighting, alignment, stream removals, images, and pages.
  */
-export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetadataMap }) {
-  const srcDoc = await PDFDocument.load(originalPdfBytes, { ignoreEncryption: true });
+export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetadataMap = {} }) {
+  if (!originalPdfBytes || originalPdfBytes.byteLength === 0) {
+    throw new Error('Original PDF data is missing or empty. Please re-open the PDF and try again.');
+  }
+  if (!Array.isArray(pagesState) || pagesState.length === 0) {
+    throw new Error('There are no pages available to export.');
+  }
+
+  let srcDoc;
+  try {
+    srcDoc = await PDFDocument.load(originalPdfBytes, { ignoreEncryption: true });
+  } catch (err) {
+    throw new Error(`Could not read source PDF structure: ${err?.message || 'Unsupported PDF file'}`);
+  }
   const outDoc = await PDFDocument.create();
   const hiddenOcgRefs = getHiddenOcgRefSet(srcDoc);
 
@@ -392,13 +487,17 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
     let totalRotation = 0;
 
     if (pageSpec.isBlank) {
-      outPage = outDoc.addPage([pageSpec.width || 612, pageSpec.height || 792]);
+      outPage = outDoc.addPage([positiveNum(pageSpec.width, 612, 72), positiveNum(pageSpec.height, 792, 72)]);
       if (pageSpec.rotationDelta) {
         totalRotation = pageSpec.rotationDelta % 360;
         outPage.setRotation(degrees(totalRotation));
       }
     } else {
-      const [copied] = await outDoc.copyPages(srcDoc, [pageSpec.sourcePageIndex]);
+      const srcIdx = pageSpec.sourcePageIndex;
+      if (!Number.isInteger(srcIdx) || srcIdx < 0 || srcIdx >= srcDoc.getPageCount()) {
+        throw new Error(`Invalid source page reference (${srcIdx}) on page ${pIdx + 1}`);
+      }
+      const [copied] = await outDoc.copyPages(srcDoc, [srcIdx]);
       outPage = outDoc.addPage(copied);
       const existingRot = outPage.getRotation().angle || 0;
       totalRotation = ((existingRot + (pageSpec.rotationDelta || 0)) % 360 + 360) % 360;
@@ -408,9 +507,9 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
     }
 
     const { width: mediaW, height: mediaH } = outPage.getSize();
-    const meta = pageSpec.isBlank ? null : pageMetadataMap[pageSpec.sourcePageIndex];
+    const meta = pageSpec.isBlank ? null : pageMetadataMap?.[pageSpec.sourcePageIndex];
 
-    if (!pageSpec.isBlank && meta) {
+    if (!pageSpec.isBlank) {
       const srcPage = srcDoc.getPage(pageSpec.sourcePageIndex);
       const hiddenPropNames = getHiddenPropertyNamesForPage(srcPage.node, hiddenOcgRefs);
       stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs);
@@ -418,44 +517,64 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
       const removedImageIds = new Set(pageSpec.removedImageIds || []);
 
       const removedRawItems = [];
-      for (const block of meta.textBlocks || []) {
+      for (const block of meta?.textBlocks || []) {
         if (removedTextIds.has(block.id)) {
-          for (let r = 0; r < block.rawItems.length; r++) {
+          for (let r = 0; r < (block.rawItems || []).length; r++) {
             removedRawItems.push({ ...block.rawItems[r], _blockId: block.id, _uid: `${block.id}-${r}` });
           }
         }
       }
-      const removedImages = (meta.images || []).filter((img) => removedImageIds.has(img.id));
+      const removedImages = (meta?.images || []).filter((img) => removedImageIds.has(img.id));
 
-      const streamRes = editPageContentStream(outDoc, outPage, {
-        removedRawTextItems: removedRawItems,
-        removedImages,
-        hiddenOcgRefs,
-        hiddenPropNames,
-      });
+      let streamRes = {
+        matchedTextCount: 0,
+        unmatchedTextItems: removedRawItems,
+        matchedImageCount: 0,
+        unmatchedImages: removedImages,
+      };
+      try {
+        streamRes = editPageContentStream(outDoc, outPage, {
+          removedRawTextItems: removedRawItems,
+          removedImages,
+          hiddenOcgRefs,
+          hiddenPropNames,
+        });
+      } catch (err) {
+        console.warn(`Content stream editing fallback on page ${pIdx + 1}:`, err);
+      }
 
       stats.streamRemovedText += streamRes.matchedTextCount;
       stats.streamRemovedImages += streamRes.matchedImageCount;
 
       for (const fallbackText of streamRes.unmatchedTextItems) {
+        const fx = finiteNum(fallbackText.pdfX, NaN);
+        const fy = finiteNum(fallbackText.pdfY, NaN);
+        const fw = finiteNum(fallbackText.pdfWidth, NaN);
+        const ffs = positiveNum(fallbackText.pdfFontSize, 12, 1);
+        if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fw) || fw <= 0) continue;
         stats.fallbackMaskedItems++;
-        const block = meta.textBlocks.find((b) => b.id === fallbackText._blockId);
+        const block = meta?.textBlocks?.find((b) => b.id === fallbackText._blockId);
         const bgColor = hexToRgbTuple(block?.bgSampleColor || '#ffffff') || rgb(1, 1, 1);
         outPage.drawRectangle({
-          x: Math.max(0, fallbackText.pdfX - 1),
-          y: Math.max(0, fallbackText.pdfY - fallbackText.pdfFontSize * 0.08),
-          width: fallbackText.pdfWidth + 3,
-          height: fallbackText.pdfFontSize * 1.02,
+          x: Math.max(0, fx - 1),
+          y: Math.max(0, fy - ffs * 0.08),
+          width: fw + 3,
+          height: ffs * 1.02,
           color: bgColor,
         });
       }
       for (const fallbackImg of streamRes.unmatchedImages) {
+        const ix = finiteNum(fallbackImg.pdfX, NaN);
+        const iy = finiteNum(fallbackImg.pdfY, NaN);
+        const iw = finiteNum(fallbackImg.pdfWidth, NaN);
+        const ih = finiteNum(fallbackImg.pdfHeight, NaN);
+        if (!Number.isFinite(ix) || !Number.isFinite(iy) || !Number.isFinite(iw) || !Number.isFinite(ih) || iw <= 0 || ih <= 0) continue;
         stats.fallbackMaskedItems++;
         outPage.drawRectangle({
-          x: fallbackImg.pdfX,
-          y: fallbackImg.pdfY,
-          width: fallbackImg.pdfWidth,
-          height: fallbackImg.pdfHeight,
+          x: ix,
+          y: iy,
+          width: iw,
+          height: ih,
           color: rgb(1, 1, 1),
         });
       }
@@ -466,18 +585,18 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
 
     const fabricObjects = pageSpec.fabricJson?.objects || [];
     for (const obj of fabricObjects) {
-      if (obj.visible === false) continue;
-      const scaleX = obj.scaleX ?? 1;
-      const scaleY = obj.scaleY ?? 1;
-      const angle = obj.angle ?? 0;
-      const opacity = obj.opacity ?? 1;
+      if (!obj || obj.visible === false) continue;
+      const scaleX = positiveNum(Math.abs(finiteNum(obj.scaleX, 1)), 1, 0.01);
+      const scaleY = positiveNum(Math.abs(finiteNum(obj.scaleY, 1)), 1, 0.01);
+      const angle = finiteNum(obj.angle, 0);
+      const opacity = Math.min(1, Math.max(0, finiteNum(obj.opacity, 1)));
       if (opacity <= 0.01) continue;
 
       if (obj.type === 'textbox' || obj.type === 'i-text' || obj.type === 'text') {
-        const baseFontSize = (obj.fontSize || 16) * scaleY;
-        const charSpacingPt = ((obj.charSpacing || 0) / 1000) * baseFontSize;
-        const boxWidth = (obj.width || 240) * scaleX;
-        const lineHeightMult = obj.lineHeight || 1.2;
+        const baseFontSize = positiveNum(finiteNum(obj.fontSize, 16) * scaleY, 16, 1);
+        const charSpacingPt = (finiteNum(obj.charSpacing, 0) / 1000) * baseFontSize;
+        const boxWidth = positiveNum(finiteNum(obj.width, 240) * scaleX, 240, 2);
+        const lineHeightMult = positiveNum(obj.lineHeight, 1.2, 0.5);
         const getCharStyle = buildCharStyleLookup(obj);
 
         const lines = wrapStyledTextToWidth(
@@ -488,8 +607,8 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
           charSpacingPt
         );
 
-        const baseLeft = obj.left || 0;
-        const baseTop = obj.top || 0;
+        const baseLeft = finiteNum(obj.left, 0);
+        const baseTop = finiteNum(obj.top, 0);
         let currentVy = baseTop;
 
         lines.forEach((lineObj) => {
@@ -575,7 +694,9 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
           }
 
           for (const run of mergedRuns) {
-            const rSize = run.style.fontSize;
+            if (!run.text) continue;
+            const rSize = positiveNum(run.style.fontSize, 12, 1);
+            const runWidth = positiveNum(run.width, rSize * 0.4, 0);
             const rColor = hexToRgbTuple(run.style.fill) || rgb(0.06, 0.09, 0.16);
 
             // 1. Inline text highlight rectangle behind text (never changes font or size)
@@ -594,7 +715,7 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
                 outPage.drawRectangle({
                   x: hlMedia.x,
                   y: hlMedia.y,
-                  width: Math.max(2, run.width),
+                  width: Math.max(2, runWidth),
                   height: hlHeight,
                   color: hlCol,
                   opacity: opacity * 0.85,
@@ -606,10 +727,11 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
             // 2. Text run drawing
             if (Math.abs(charSpacingPt) > 0.05) {
               let chVx = run.startVx;
-              for (const ch of run.text) {
+              for (const rawCh of run.text) {
+                const safe = measureCharSafe(run.font, rawCh, rSize);
                 const rv = rotatePointAround(chVx, baselineVy, baseLeft, baseTop, angle);
                 const mp = toMedia(rv.x, rv.y);
-                outPage.drawText(ch, {
+                outPage.drawText(safe.ch, {
                   x: mp.x,
                   y: mp.y,
                   size: rSize,
@@ -618,12 +740,13 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
                   opacity,
                   rotate: degrees(objAngleInMedia(angle)),
                 });
-                chVx += run.font.widthOfTextAtSize(ch, rSize) + charSpacingPt;
+                chVx += safe.w + charSpacingPt;
               }
             } else {
+              const safeRun = measureCharSafe(run.font, run.text, rSize);
               const rv = rotatePointAround(run.startVx, baselineVy, baseLeft, baseTop, angle);
               const mp = toMedia(rv.x, rv.y);
-              outPage.drawText(run.text, {
+              outPage.drawText(safeRun.ch, {
                 x: mp.x,
                 y: mp.y,
                 size: rSize,
@@ -638,7 +761,7 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
             if (run.style.underline && run.text.trim().length > 0) {
               const ulY = baselineVy + Math.max(1.5, rSize * 0.12);
               const rs = rotatePointAround(run.startVx, ulY, baseLeft, baseTop, angle);
-              const re = rotatePointAround(run.startVx + run.width, ulY, baseLeft, baseTop, angle);
+              const re = rotatePointAround(run.startVx + runWidth, ulY, baseLeft, baseTop, angle);
               outPage.drawLine({
                 start: toMedia(rs.x, rs.y),
                 end: toMedia(re.x, re.y),
@@ -655,10 +778,10 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
       } else if (obj.type === 'image' && obj.src) {
         try {
           const embedded = await embedFabricImage(outDoc, obj.src);
-          const w = (obj.width || embedded.width) * scaleX;
-          const h = (obj.height || embedded.height) * scaleY;
-          const left = obj.left || 0;
-          const top = obj.top || 0;
+          const w = positiveNum(finiteNum(obj.width, embedded.width) * scaleX, embedded.width || 60, 1);
+          const h = positiveNum(finiteNum(obj.height, embedded.height) * scaleY, embedded.height || 60, 1);
+          const left = finiteNum(obj.left, 0);
+          const top = finiteNum(obj.top, 0);
           const blVis = rotatePointAround(left, top + h, left, top, angle);
           const blMedia = toMedia(blVis.x, blVis.y);
 
@@ -675,17 +798,24 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
           console.warn('Skipped image during export:', err);
         }
       } else if (obj.type === 'rect') {
-        const w = (obj.width || 0) * scaleX;
-        const h = (obj.height || 0) * scaleY;
+        const w = Math.abs(finiteNum(obj.width, 0)) * scaleX;
+        const h = Math.abs(finiteNum(obj.height, 0)) * scaleY;
+        if (w < 0.5 || h < 0.5) continue;
         if (obj.nexKind === 'highlight' && (w < 4 || h < 4)) continue;
-        const left = obj.left || 0;
-        const top = obj.top || 0;
+        const left = finiteNum(obj.left, 0);
+        const top = finiteNum(obj.top, 0);
         const fillCol = hexToRgbTuple(obj.fill);
         const strokeCol = hexToRgbTuple(obj.stroke);
-        const strokeWidth = (obj.strokeWidth || 0) * Math.max(scaleX, scaleY);
+        if (!fillCol && !strokeCol) continue;
+        const strokeWidth = Math.max(0, finiteNum(obj.strokeWidth, 0) * Math.max(scaleX, scaleY));
 
-        if ((obj.rx || 0) > 0 && totalRotation === 0 && !angle) {
-          const svgPath = roundedRectSvgPath(w, h, (obj.rx || 0) * scaleX, (obj.ry || obj.rx || 0) * scaleY);
+        if (finiteNum(obj.rx, 0) > 0 && totalRotation === 0 && !angle) {
+          const svgPath = roundedRectSvgPath(
+            w,
+            h,
+            finiteNum(obj.rx, 0) * scaleX,
+            finiteNum(obj.ry ?? obj.rx, 0) * scaleY
+          );
           outPage.drawSvgPath(svgPath, {
             x: left,
             y: mediaH - top,
@@ -713,15 +843,16 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         }
         stats.drawnObjects++;
       } else if (obj.type === 'circle' || obj.type === 'ellipse') {
-        const rx = (obj.radius || obj.rx || (obj.width || 40) / 2) * scaleX;
-        const ry = (obj.radius || obj.ry || (obj.height || 40) / 2) * scaleY;
-        const left = obj.left || 0;
-        const top = obj.top || 0;
+        const rx = positiveNum(finiteNum(obj.radius ?? obj.rx ?? finiteNum(obj.width, 40) / 2, 20) * scaleX, 20, 0.5);
+        const ry = positiveNum(finiteNum(obj.radius ?? obj.ry ?? finiteNum(obj.height, 40) / 2, 20) * scaleY, 20, 0.5);
+        const left = finiteNum(obj.left, 0);
+        const top = finiteNum(obj.top, 0);
         const centerVis = rotatePointAround(left + rx, top + ry, left, top, angle);
         const centerMedia = toMedia(centerVis.x, centerVis.y);
         const fillCol = hexToRgbTuple(obj.fill);
         const strokeCol = hexToRgbTuple(obj.stroke);
-        const strokeWidth = (obj.strokeWidth || 0) * Math.max(scaleX, scaleY);
+        if (!fillCol && !strokeCol) continue;
+        const strokeWidth = Math.max(0, finiteNum(obj.strokeWidth, 0) * Math.max(scaleX, scaleY));
 
         outPage.drawEllipse({
           x: centerMedia.x,
@@ -737,13 +868,14 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         });
         stats.drawnObjects++;
       } else if (obj.type === 'triangle') {
-        const w = (obj.width || 60) * scaleX;
-        const h = (obj.height || 60) * scaleY;
-        const left = obj.left || 0;
-        const top = obj.top || 0;
+        const w = positiveNum(finiteNum(obj.width, 60) * scaleX, 60, 1);
+        const h = positiveNum(finiteNum(obj.height, 60) * scaleY, 60, 1);
+        const left = finiteNum(obj.left, 0);
+        const top = finiteNum(obj.top, 0);
         const fillCol = hexToRgbTuple(obj.fill);
         const strokeCol = hexToRgbTuple(obj.stroke);
-        const sw = (obj.strokeWidth || 2) * Math.max(scaleX, scaleY);
+        if (!fillCol && !strokeCol) continue;
+        const sw = Math.max(0.5, finiteNum(obj.strokeWidth, 2) * Math.max(scaleX, scaleY));
 
         const rp1 = rotatePointAround(left + w / 2, top, left, top, angle);
         const rp2 = rotatePointAround(left + w, top + h, left, top, angle);
@@ -771,15 +903,15 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         }
         stats.drawnObjects++;
       } else if (obj.type === 'line') {
-        const left = obj.left || 0;
-        const top = obj.top || 0;
-        const w = (obj.width || 0) * scaleX;
-        const h = (obj.height || 0) * scaleY;
+        const left = finiteNum(obj.left, 0);
+        const top = finiteNum(obj.top, 0);
+        const w = finiteNum(obj.width, 0) * scaleX;
+        const h = finiteNum(obj.height, 0) * scaleY;
         const useBounds = obj.x1 === undefined;
-        const vStartX = useBounds ? left : left + (obj.x1 <= obj.x2 ? 0 : w);
-        const vStartY = useBounds ? top : top + (obj.y1 <= obj.y2 ? 0 : h);
-        const vEndX = useBounds ? left + w : left + (obj.x1 <= obj.x2 ? w : 0);
-        const vEndY = useBounds ? top + h : top + (obj.y1 <= obj.y2 ? h : 0);
+        const vStartX = useBounds ? left : left + (finiteNum(obj.x1, 0) <= finiteNum(obj.x2, 0) ? 0 : w);
+        const vStartY = useBounds ? top : top + (finiteNum(obj.y1, 0) <= finiteNum(obj.y2, 0) ? 0 : h);
+        const vEndX = useBounds ? left + w : left + (finiteNum(obj.x1, 0) <= finiteNum(obj.x2, 0) ? w : 0);
+        const vEndY = useBounds ? top + h : top + (finiteNum(obj.y1, 0) <= finiteNum(obj.y2, 0) ? h : 0);
 
         const rStart = rotatePointAround(vStartX, vStartY, left, top, angle);
         const rEnd = rotatePointAround(vEndX, vEndY, left, top, angle);
@@ -787,7 +919,7 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         outPage.drawLine({
           start: toMedia(rStart.x, rStart.y),
           end: toMedia(rEnd.x, rEnd.y),
-          thickness: Math.max(1, (obj.strokeWidth || 2) * Math.max(scaleX, scaleY)),
+          thickness: Math.max(1, finiteNum(obj.strokeWidth, 2) * Math.max(scaleX, scaleY)),
           color: hexToRgbTuple(obj.stroke || '#38bdf8') || rgb(0.22, 0.74, 0.97),
           opacity,
           lineCap: LineCapStyle.Round,
@@ -796,18 +928,21 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
       } else if (obj.type === 'path' && Array.isArray(obj.path)) {
         const strokeCol = hexToRgbTuple(obj.stroke || '#0f172a');
         const fillCol = hexToRgbTuple(obj.fill);
-        const sw = Math.max(0.8, (obj.strokeWidth || 2) * Math.max(scaleX, scaleY));
+        const sw = Math.max(0.8, finiteNum(obj.strokeWidth, 2) * Math.max(scaleX, scaleY));
         const offset = obj.pathOffset || computePathOffsetFallback(obj.path);
-        const ox = offset.x;
-        const oy = offset.y;
-        const left = obj.left || 0;
-        const top = obj.top || 0;
-        const cx = left + ((obj.width || 0) + (obj.strokeWidth || 0)) * scaleX * 0.5;
-        const cy = top + ((obj.height || 0) + (obj.strokeWidth || 0)) * scaleY * 0.5;
+        const ox = finiteNum(offset.x, 0);
+        const oy = finiteNum(offset.y, 0);
+        const left = finiteNum(obj.left, 0);
+        const top = finiteNum(obj.top, 0);
+        const cx = left + (finiteNum(obj.width, 0) + finiteNum(obj.strokeWidth, 0)) * scaleX * 0.5;
+        const cy = top + (finiteNum(obj.height, 0) + finiteNum(obj.strokeWidth, 0)) * scaleY * 0.5;
 
         const mapCmdPt = (px, py) => {
-          const vx = cx + (px - ox) * scaleX;
-          const vy = cy + (py - oy) * scaleY;
+          const nx = finiteNum(px, NaN);
+          const ny = finiteNum(py, NaN);
+          if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+          const vx = cx + (nx - ox) * scaleX;
+          const vy = cy + (ny - oy) * scaleY;
           const rotVis = rotatePointAround(vx, vy, left, top, angle);
           return toMedia(rotVis.x, rotVis.y);
         };
@@ -817,36 +952,46 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         const lineCol = strokeCol || fillCol || rgb(0.06, 0.09, 0.16);
 
         for (const cmd of obj.path) {
-          const t = cmd[0];
+          if (!Array.isArray(cmd) || cmd.length === 0) continue;
+          const t = String(cmd[0]).toUpperCase();
           if (t === 'M') {
-            lastPt = mapCmdPt(cmd[1], cmd[2]);
-            if (!firstPt) firstPt = lastPt;
+            const pt = mapCmdPt(cmd[1], cmd[2]);
+            if (pt) {
+              lastPt = pt;
+              if (!firstPt) firstPt = pt;
+            }
           } else if (t === 'L' && lastPt) {
             const nextPt = mapCmdPt(cmd[1], cmd[2]);
-            outPage.drawLine({
-              start: lastPt,
-              end: nextPt,
-              thickness: sw,
-              color: lineCol,
-              opacity,
-              lineCap: LineCapStyle.Round,
-            });
-            lastPt = nextPt;
+            if (nextPt) {
+              outPage.drawLine({
+                start: lastPt,
+                end: nextPt,
+                thickness: sw,
+                color: lineCol,
+                opacity,
+                lineCap: LineCapStyle.Round,
+              });
+              lastPt = nextPt;
+            }
           } else if (t === 'Q' && lastPt) {
             const cPt = mapCmdPt(cmd[1], cmd[2]);
             const endPt = mapCmdPt(cmd[3], cmd[4]);
-            outPage.drawLine({ start: lastPt, end: cPt, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
-            outPage.drawLine({ start: cPt, end: endPt, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
-            lastPt = endPt;
+            if (cPt && endPt) {
+              outPage.drawLine({ start: lastPt, end: cPt, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
+              outPage.drawLine({ start: cPt, end: endPt, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
+              lastPt = endPt;
+            }
           } else if (t === 'C' && lastPt) {
             const p1 = mapCmdPt(cmd[1], cmd[2]);
             const p2 = mapCmdPt(cmd[3], cmd[4]);
             const endPt = mapCmdPt(cmd[5], cmd[6]);
-            outPage.drawLine({ start: lastPt, end: p1, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
-            outPage.drawLine({ start: p1, end: p2, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
-            outPage.drawLine({ start: p2, end: endPt, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
-            lastPt = endPt;
-          } else if ((t === 'Z' || t === 'z') && lastPt && firstPt) {
+            if (p1 && p2 && endPt) {
+              outPage.drawLine({ start: lastPt, end: p1, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
+              outPage.drawLine({ start: p1, end: p2, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
+              outPage.drawLine({ start: p2, end: endPt, thickness: sw, color: lineCol, opacity, lineCap: LineCapStyle.Round });
+              lastPt = endPt;
+            }
+          } else if (t === 'Z' && lastPt && firstPt) {
             outPage.drawLine({
               start: lastPt,
               end: firstPt,
@@ -859,12 +1004,12 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         }
         stats.drawnObjects++;
       } else if (obj.type === 'group' && Array.isArray(obj.objects)) {
-        const groupLeft = obj.left || 0;
-        const groupTop = obj.top || 0;
-        const gw = (obj.width || 0) * scaleX;
-        const gh = (obj.height || 0) * scaleY;
+        const groupLeft = finiteNum(obj.left, 0);
+        const groupTop = finiteNum(obj.top, 0);
+        const gw = finiteNum(obj.width, 0) * scaleX;
+        const gh = finiteNum(obj.height, 0) * scaleY;
         const strokeCol = hexToRgbTuple(obj.objects[0]?.stroke || '#38bdf8') || rgb(0.22, 0.74, 0.97);
-        const sw = Math.max(1.5, (obj.objects[0]?.strokeWidth || 2.5) * Math.max(scaleX, scaleY));
+        const sw = Math.max(1.5, finiteNum(obj.objects[0]?.strokeWidth, 2.5) * Math.max(scaleX, scaleY));
 
         const midVy = groupTop + gh / 2;
         const rs = rotatePointAround(groupLeft, midVy, groupLeft, groupTop, angle);
@@ -882,6 +1027,11 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
     }
   }
 
-  const bytes = await outDoc.save();
+  let bytes;
+  try {
+    bytes = await outDoc.save();
+  } catch {
+    bytes = await outDoc.save({ useObjectStreams: false });
+  }
   return { bytes, stats };
 }

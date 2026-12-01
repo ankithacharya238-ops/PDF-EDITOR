@@ -1,4 +1,4 @@
-import { PDFArray, PDFDict, PDFName, PDFRawStream, PDFRef, decodePDFRawStream } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, decodePDFRawStream } from 'pdf-lib';
 import pako from 'pako';
 
 function bytesToLatin1(bytes) {
@@ -166,6 +166,10 @@ function tokenizeContentStream(src) {
 
     const start = i;
     while (i < len && !/[\s()<>[\]{}/%]/.test(src[i])) i++;
+    if (i === start) {
+      i++;
+      continue;
+    }
     const word = src.slice(start, i);
     const isNum = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(word);
     tokens.push({
@@ -191,10 +195,13 @@ function decodeRawStreamString(streamObj) {
   try {
     return bytesToLatin1(decodePDFRawStream(streamObj).decode());
   } catch {
+    const raw = streamObj.getContents();
+    const hasFilter = streamObj.dict?.has?.(PDFName.of('Filter'));
     try {
-      return bytesToLatin1(pako.inflate(streamObj.getContents()));
+      return bytesToLatin1(pako.inflate(raw));
     } catch {
-      return bytesToLatin1(streamObj.getContents());
+      // Never treat undecodable filtered/encrypted binary data as a content stream
+      return hasFilter ? null : bytesToLatin1(raw);
     }
   }
 }
@@ -214,7 +221,13 @@ function getDecodedPageContentString(page) {
   const contents = page.node.Contents();
   if (!contents) return '';
   const streams = collectStreams(contents);
-  return streams.map(decodeRawStreamString).join('\n');
+  const decodedParts = [];
+  for (const s of streams) {
+    const part = decodeRawStreamString(s);
+    if (part === null) return '';
+    decodedParts.push(part);
+  }
+  return decodedParts.join('\n');
 }
 
 /**
@@ -403,7 +416,13 @@ function processStreamTextAndImages({
       let decodedPieces = '';
 
       if (op === 'TJ') {
-        const openIdx = operandStack.findLastIndex((t) => t.type === 'bracket' && t.value === '[');
+        let openIdx = -1;
+        for (let k = operandStack.length - 1; k >= 0; k--) {
+          if (operandStack[k].type === 'bracket' && operandStack[k].value === '[') {
+            openIdx = k;
+            break;
+          }
+        }
         if (openIdx !== -1) {
           opStart = operandStack[openIdx].start;
           for (let k = openIdx + 1; k < operandStack.length; k++) {
@@ -478,22 +497,29 @@ function processStreamTextAndImages({
                   const formRes = xObj.dict.lookup(PDFName.of('Resources')) || resourcesDict;
                   const formSrc = decodeRawStreamString(xObj);
                   const formHiddenProps = getHiddenPropertyNamesForPage(xObj.dict, hiddenOcgRefs);
-                  const updatedFormSrc = processStreamTextAndImages({
-                    src: formSrc,
-                    resourcesDict: formRes,
-                    initialCtm: multiplyMatrices(ctm, formMatrix),
-                    removedRawTextItems,
-                    removedImages,
-                    matchedTextIds,
-                    matchedImageIds,
-                    hiddenPropNames: formHiddenProps,
-                    depth: depth + 1,
-                    pdfDoc,
-                    hiddenOcgRefs,
-                  });
+                  const updatedFormSrc =
+                    formSrc === null
+                      ? null
+                      : processStreamTextAndImages({
+                          src: formSrc,
+                          resourcesDict: formRes,
+                          initialCtm: multiplyMatrices(ctm, formMatrix),
+                          removedRawTextItems,
+                          removedImages,
+                          matchedTextIds,
+                          matchedImageIds,
+                          hiddenPropNames: formHiddenProps,
+                          depth: depth + 1,
+                          pdfDoc,
+                          hiddenOcgRefs,
+                        });
                   if (updatedFormSrc !== null) {
-                    const newForm = pdfDoc.context.flateStream(latin1ToBytes(updatedFormSrc), xObj.dict.clone(pdfDoc.context));
-                    // Replace stream contents via new indirect ref in XObject dict
+                    const formDict = xObj.dict.clone(pdfDoc.context);
+                    const compressed = pako.deflate(latin1ToBytes(updatedFormSrc));
+                    formDict.delete(PDFName.of('DecodeParms'));
+                    formDict.set(PDFName.of('Filter'), PDFName.of('FlateDecode'));
+                    formDict.set(PDFName.of('Length'), PDFNumber.of(compressed.length));
+                    const newForm = PDFRawStream.of(formDict, compressed);
                     const formRef = pdfDoc.context.register(newForm);
                     xObjs.set(PDFName.of(resName), formRef);
                   }

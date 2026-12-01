@@ -1244,12 +1244,16 @@ export default function PdfPageCanvas({
         commitFabricChanges();
       },
       clearSelection: () => {
-        const active = fc.getActiveObject();
-        if (active && active.isEditing && typeof active.exitEditing === 'function') {
-          active.exitEditing();
+        try {
+          const active = fc.getActiveObject();
+          if (active && active.isEditing && typeof active.exitEditing === 'function') {
+            active.exitEditing();
+          }
+          fc.discardActiveObject();
+          fc.renderAll();
+        } catch (err) {
+          console.warn('clearSelection warning:', err);
         }
-        fc.discardActiveObject();
-        fc.renderAll();
       },
     });
 
@@ -1371,7 +1375,7 @@ export default function PdfPageCanvas({
     tb.enterEditing();
     fc.renderAll();
 
-    const json = fc.toJSON(CUSTOM_PROPS);
+    const json = sanitizeCanvasObjectsForExport(fc);
     lastJsonRef.current = JSON.stringify(json);
     onCommitPageUpdate(pageSpec.id, {
       removedTextIds: [...(pageSpec.removedTextIds || []), block.id],
