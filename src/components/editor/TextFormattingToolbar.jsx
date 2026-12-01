@@ -143,7 +143,7 @@ export default function TextFormattingToolbar({
         <div className="flex items-center gap-1 bg-slate-900/70 border border-white/10 rounded-lg px-1 py-0.5">
           <button
             type="button"
-            onClick={() => onUpdateSelected({ fontSize: Math.max(6, activeSize - 1) })}
+            onClick={() => onUpdateSelected({ fontSize: Math.max(6, Math.round((activeSize - 1) * 100) / 100) })}
             className="w-5 h-5 rounded hover:bg-white/10 text-xs text-slate-300 hover:text-white"
             title="Decrease font size"
           >
@@ -154,7 +154,7 @@ export default function TextFormattingToolbar({
           </span>
           <button
             type="button"
-            onClick={() => onUpdateSelected({ fontSize: Math.min(144, activeSize + 1) })}
+            onClick={() => onUpdateSelected({ fontSize: Math.min(144, Math.round((activeSize + 1) * 100) / 100) })}
             className="w-5 h-5 rounded hover:bg-white/10 text-xs text-slate-300 hover:text-white"
             title="Increase font size"
           >

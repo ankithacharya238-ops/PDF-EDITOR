@@ -191,20 +191,30 @@ export async function extractPageMetadata(page, pageIndex) {
   for (const item of textContent.items) {
     if (!item.str || !item.str.trim()) continue;
     const tx = Util.transform(viewport.transform, item.transform);
-    const fontSize = Math.hypot(item.transform[0], item.transform[1]) || item.height || 12;
-    const vpFontSize = Math.hypot(tx[0], tx[1]) || fontSize;
+    const fontSize =
+      Math.hypot(item.transform[2], item.transform[3]) ||
+      Math.hypot(item.transform[0], item.transform[1]) ||
+      item.height ||
+      12;
+    const vpFontSize = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || fontSize;
 
     let realFontName = item.fontName || '';
+    let fontObj = null;
     try {
       if (page.commonObjs.has(item.fontName)) {
-        const fontObj = page.commonObjs.get(item.fontName);
+        fontObj = page.commonObjs.get(item.fontName);
         if (fontObj?.name) realFontName = fontObj.name;
       }
     } catch {
       // ignore
     }
 
-    const fontInfo = guessFontInfo(realFontName);
+    const styleMeta = textContent.styles?.[item.fontName];
+    const fontInfo = guessFontInfo(realFontName, {
+      fallbackFontFamily: fontObj?.fallbackName || styleMeta?.fontFamily || '',
+      bold: fontObj?.bold,
+      italic: fontObj?.italic,
+    });
     const width = Math.max(item.width || 4, 4);
     const height = Math.max(vpFontSize * 1.15, 10);
     const left = tx[4];
@@ -238,12 +248,18 @@ export async function extractPageMetadata(page, pageIndex) {
     const sameBaseline =
       prev &&
       Math.abs(prev.baselineY - item.baselineY) <= Math.max(prev.fontSize, item.fontSize) * 0.35;
-    const sameSize = prev && Math.abs(prev.fontSize - item.fontSize) <= 2;
+    const sameSize =
+      prev && Math.abs(prev.fontSize - item.fontSize) <= Math.max(0.6, prev.fontSize * 0.06);
+    const sameFontFamily =
+      prev &&
+      prev.fontInfo?.mappedFamily === item.fontInfo?.mappedFamily &&
+      Boolean(prev.fontInfo?.isBold) === Boolean(item.fontInfo?.isBold) &&
+      Boolean(prev.fontInfo?.isItalic) === Boolean(item.fontInfo?.isItalic);
     const prevRight = prev ? prev.left + prev.width : 0;
     const gap = item.left - prevRight;
     const closeHorizontally = prev && gap >= -4 && gap <= item.fontSize * 2.2;
 
-    if (sameBaseline && sameSize && closeHorizontally) {
+    if (sameBaseline && sameSize && sameFontFamily && closeHorizontally) {
       const spacer = gap > item.fontSize * 0.25 && !prev.text.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '';
       prev.text += spacer + item.str;
       prev.width = Math.max(prev.left + prev.width, item.left + item.width) - prev.left;
@@ -260,7 +276,7 @@ export async function extractPageMetadata(page, pageIndex) {
         width: item.width,
         height: item.height,
         baselineY: item.baselineY,
-        fontSize: Math.round(item.fontSize * 10) / 10,
+        fontSize: Math.round(item.fontSize * 100) / 100,
         pdfX: item.pdfX,
         pdfY: item.pdfY,
         fontInfo: item.fontInfo,

@@ -455,6 +455,7 @@ export default function RightPropertiesPanel({
                   type="number"
                   min={6}
                   max={144}
+                  step="any"
                   value={displayFontSize}
                   onChange={(e) =>
                     onUpdateSelected({ fontSize: Math.max(6, Number(e.target.value) || 12) })

@@ -339,17 +339,26 @@ export const DEFAULT_TEXT_STYLE = {
 
 export function resolveFontOption(fontIdOrName = 'Helvetica') {
   if (!fontIdOrName) return FONT_OPTIONS[1]; // Helvetica
-  const lower = String(fontIdOrName).toLowerCase().trim();
-  const exact = FONT_OPTIONS.find((f) => f.id.toLowerCase() === lower);
+  const raw = String(fontIdOrName).trim();
+  const lower = raw.toLowerCase();
+  const primaryName = raw.split(',')[0].replace(/['"]/g, '').trim().toLowerCase();
+
+  const exact = FONT_OPTIONS.find(
+    (f) => f.id.toLowerCase() === lower || f.cssFamily.toLowerCase() === lower || f.id.toLowerCase() === primaryName
+  );
   if (exact) return exact;
-  if (lower === 'times' || lower.includes('times')) {
+
+  if (primaryName === 'times' || lower.startsWith('times') || primaryName.includes('times')) {
     return FONT_OPTIONS.find((f) => f.id === 'Times New Roman') || FONT_OPTIONS[1];
   }
-  if (lower === 'courier' || lower.includes('courier')) {
+  if (primaryName === 'courier' || lower.startsWith('courier') || primaryName.includes('courier')) {
     return FONT_OPTIONS.find((f) => f.id === 'Courier New') || FONT_OPTIONS[1];
   }
   const partial = FONT_OPTIONS.find(
-    (f) => lower.includes(f.id.toLowerCase()) || f.id.toLowerCase().includes(lower)
+    (f) =>
+      primaryName.includes(f.id.toLowerCase()) ||
+      lower.includes(f.id.toLowerCase()) ||
+      f.id.toLowerCase().includes(primaryName || lower)
   );
   return partial || FONT_OPTIONS[1];
 }

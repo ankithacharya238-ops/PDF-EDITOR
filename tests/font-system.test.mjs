@@ -190,6 +190,118 @@ async function runFontTests() {
     assert.ok(extracted.includes(`Font_${i}_`), `Exported PDF missing text for font ${FONT_OPTIONS[i].id}`);
   }
 
+  console.log('6. Verifying exact font family resolution & fractional size preservation across Times New Roman, Courier, Helvetica...');
+  for (const fontOpt of FONT_OPTIONS) {
+    assert.equal(
+      resolveFontOption(fontOpt.cssFamily).id,
+      fontOpt.id,
+      `cssFamily resolution drifted for ${fontOpt.id}`
+    );
+  }
+
+  const opaqueSerif = guessFontInfo('g_d0_f9', { fallbackFontFamily: 'serif', bold: true, italic: true });
+  assert.equal(opaqueSerif.mappedFamily, 'Times New Roman');
+  assert.equal(opaqueSerif.isBold, true);
+  assert.equal(opaqueSerif.isItalic, true);
+  const opaqueMono = guessFontInfo('F4', { fallbackFontFamily: 'monospace' });
+  assert.equal(opaqueMono.mappedFamily, 'Courier New');
+
+  // Generate PDF with Times-Roman 13.5pt and Courier 10.5pt, verify exact extraction and re-export
+  const { StandardFonts } = await import('pdf-lib');
+  const multiFontDoc = await PDFDocument.create();
+  const mfPage = multiFontDoc.addPage([612, 792]);
+  const timesFont = await multiFontDoc.embedFont(StandardFonts.TimesRoman);
+  const courierFont = await multiFontDoc.embedFont(StandardFonts.CourierBold);
+  mfPage.drawText('Times New Roman 13.5pt Sample', { x: 50, y: 700, size: 13.5, font: timesFont });
+  mfPage.drawText('Courier Bold 10.5pt Sample', { x: 50, y: 660, size: 10.5, font: courierFont });
+  const mfBytes = await multiFontDoc.save();
+
+  const mfParsed = await pdfjsLib.getDocument({ data: mfBytes.slice(), verbosity: 0 }).promise;
+  const mfP1 = await mfParsed.getPage(1);
+  await mfP1.getOperatorList();
+  const mfTc = await mfP1.getTextContent();
+  const timesItem = mfTc.items.find((it) => it.str.includes('Times New Roman'));
+  const courierItem = mfTc.items.find((it) => it.str.includes('Courier Bold'));
+  assert.ok(timesItem && courierItem);
+
+  const tFontObj = mfP1.commonObjs.get(timesItem.fontName);
+  const tGuessed = guessFontInfo(tFontObj?.name || timesItem.fontName, {
+    fallbackFontFamily: mfTc.styles?.[timesItem.fontName]?.fontFamily,
+  });
+  assert.equal(tGuessed.mappedFamily, 'Times New Roman');
+  const tSize = Math.round((Math.hypot(timesItem.transform[2], timesItem.transform[3]) || timesItem.transform[0]) * 100) / 100;
+  assert.equal(tSize, 13.5);
+
+  const cFontObj = mfP1.commonObjs.get(courierItem.fontName);
+  const cGuessed = guessFontInfo(cFontObj?.name || courierItem.fontName, {
+    fallbackFontFamily: mfTc.styles?.[courierItem.fontName]?.fontFamily,
+  });
+  assert.equal(cGuessed.mappedFamily, 'Courier New');
+  assert.equal(cGuessed.isBold, true);
+  const cSize = Math.round((Math.hypot(courierItem.transform[2], courierItem.transform[3]) || courierItem.transform[0]) * 100) / 100;
+  assert.equal(cSize, 10.5);
+
+  // Edit text keeping preserved font family + exact fractional size and export
+  const { bytes: mfOut } = await exportEditedPdf({
+    originalPdfBytes: mfBytes,
+    pagesState: [
+      {
+        id: 'mfp1',
+        isBlank: false,
+        sourcePageIndex: 0,
+        width: 612,
+        height: 792,
+        rotationDelta: 0,
+        removedTextIds: [],
+        removedImageIds: [],
+        fabricJson: {
+          version: '5.3.0',
+          objects: [
+            {
+              type: 'textbox',
+              left: 50,
+              top: 160,
+              width: 300,
+              fontSize: tSize,
+              fontFamily: resolveFontOption(tGuessed.mappedFamily).cssFamily,
+              nexFontId: tGuessed.mappedFamily,
+              fontWeight: tGuessed.fontWeight,
+              fontStyle: 'normal',
+              fill: '#0f172a',
+              text: 'Edited Times New Roman 13.5pt',
+            },
+            {
+              type: 'textbox',
+              left: 50,
+              top: 210,
+              width: 300,
+              fontSize: cSize,
+              fontFamily: resolveFontOption(cGuessed.mappedFamily).cssFamily,
+              nexFontId: cGuessed.mappedFamily,
+              fontWeight: cGuessed.fontWeight,
+              fontStyle: 'normal',
+              fill: '#0f172a',
+              text: 'Edited Courier 10.5pt',
+            },
+          ],
+        },
+      },
+    ],
+    pageMetadataMap: { 0: { width: 612, height: 792, textBlocks: [], images: [] } },
+  });
+
+  const mfOutParsed = await pdfjsLib.getDocument({ data: mfOut.slice(), verbosity: 0 }).promise;
+  const mfOutP1 = await mfOutParsed.getPage(1);
+  await mfOutP1.getOperatorList();
+  const mfOutTc = await mfOutP1.getTextContent();
+  const editedTimes = mfOutTc.items.find((it) => it.str.includes('Edited Times New Roman'));
+  const editedCourier = mfOutTc.items.find((it) => it.str.includes('Edited Courier'));
+  assert.ok(editedTimes && editedCourier);
+  assert.equal(Math.round(editedTimes.transform[0] * 100) / 100, 13.5);
+  assert.equal(Math.round(editedCourier.transform[0] * 100) / 100, 10.5);
+  assert.ok(/Times/i.test(mfOutP1.commonObjs.get(editedTimes.fontName)?.name || ''));
+  assert.ok(/Courier/i.test(mfOutP1.commonObjs.get(editedCourier.fontName)?.name || ''));
+
   console.log(`All font library (${FONT_OPTIONS.length} fonts), sharpening, formatting preservation, and PDF export tests passed!`);
 }
 
