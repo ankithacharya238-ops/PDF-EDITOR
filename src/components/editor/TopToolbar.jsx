@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Grid3x3,
   HelpCircle,
   Maximize2,
   Redo2,
@@ -32,6 +33,8 @@ export default function TopToolbar({
   zoom,
   onZoomChange,
   onFitToScreen,
+  gridEnabled,
+  onToggleGrid,
   currentPageNumber,
   totalPages,
   onPrevPage,
@@ -168,6 +171,20 @@ export default function TopToolbar({
             className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-300 hover:text-cyan-300 hover:bg-white/10"
           >
             <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleGrid}
+            title="Toggle non-printing alignment grid & snap guides"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg transition-colors ${
+              gridEnabled
+                ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/50'
+                : 'text-slate-300 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <Grid3x3 className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline text-[11px] font-medium">Grid</span>
           </button>
         </div>
       </div>

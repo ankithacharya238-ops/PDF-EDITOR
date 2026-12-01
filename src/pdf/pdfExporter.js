@@ -1,6 +1,6 @@
-import { PDFArray, PDFDict, PDFDocument, PDFName, StandardFonts, degrees, rgb, LineCapStyle } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, StandardFonts, degrees, rgb, LineCapStyle } from 'pdf-lib';
 import { resolveFontOption } from '../config/editorConfig.js';
-import { editPageContentStream, getHiddenOcgRefSet, getHiddenPropertyNamesForPage } from './pdfStreamEditor.js';
+import { editPageContentStream, getHiddenOcgRefSet, getHiddenPropertyNamesForPage, isOcDictHidden } from './pdfStreamEditor.js';
 
 function finiteNum(value, fallback = 0) {
   const n = typeof value === 'number' ? value : Number(value);
@@ -57,12 +57,79 @@ function sanitizeHighlightColor(color) {
   return trimmed;
 }
 
+function isYellowPdfColorArray(cArr) {
+  if (!(cArr instanceof PDFArray)) return false;
+  if (cArr.size() === 3) {
+    const r = cArr.lookup(0)?.asNumber?.() ?? 0;
+    const g = cArr.lookup(1)?.asNumber?.() ?? 0;
+    const b = cArr.lookup(2)?.asNumber?.() ?? 1;
+    return r >= 0.7 && g >= 0.68 && b <= 0.45 && r - b >= 0.35 && g - b >= 0.3;
+  }
+  if (cArr.size() === 4) {
+    const c = cArr.lookup(0)?.asNumber?.() ?? 1;
+    const m = cArr.lookup(1)?.asNumber?.() ?? 1;
+    const y = cArr.lookup(2)?.asNumber?.() ?? 0;
+    const k = cArr.lookup(3)?.asNumber?.() ?? 1;
+    return c <= 0.25 && m <= 0.3 && y >= 0.45 && k <= 0.25;
+  }
+  return false;
+}
+
+function getAnnotPdfRect(dict) {
+  try {
+    const rectArr = dict.lookup(PDFName.of('Rect'));
+    if (!(rectArr instanceof PDFArray) || rectArr.size() < 4) return null;
+    const x1 = rectArr.lookup(0)?.asNumber?.();
+    const y1 = rectArr.lookup(1)?.asNumber?.();
+    const x2 = rectArr.lookup(2)?.asNumber?.();
+    const y2 = rectArr.lookup(3)?.asNumber?.();
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return null;
+    return {
+      minX: Math.min(x1, x2),
+      minY: Math.min(y1, y2),
+      maxX: Math.max(x1, x2),
+      maxY: Math.max(y1, y2),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function pdfRectsOverlap(a, b, pad = 3) {
+  if (!a || !b) return false;
+  return (
+    a.minX <= b.maxX + pad &&
+    a.maxX >= b.minX - pad &&
+    a.minY <= b.maxY + pad &&
+    a.maxY >= b.minY - pad
+  );
+}
+
+function isApAppearanceHiddenOrEmpty(dict, ap) {
+  if (!(ap instanceof PDFDict)) return true;
+  const apN = ap.lookup(PDFName.of('N'));
+  if (!apN) return true;
+  if (apN instanceof PDFRawStream) {
+    return (apN.getContents()?.length ?? 0) === 0;
+  }
+  if (apN instanceof PDFDict) {
+    const asObj = dict.lookup(PDFName.of('AS'));
+    const asName = asObj instanceof PDFName ? asObj.asString() : '';
+    if (asName === '/Off') return true;
+    if (asName) {
+      const stateStream = apN.lookup(PDFName.of(asName.slice(1)));
+      if (!stateStream) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Strips ONLY hidden/NoView annotations or OFF-layer annotations (such as hidden yellow
- * highlight annotations that PDF.js hides in the editor) while preserving all visible
- * intentional annotations, red markings, underlines, inks, and borders.
+ * Strips ONLY hidden/NoView/Invisible/OFF-layer annotations and unwanted yellow
+ * highlights (hidden, empty-appearance, zero-opacity, or overlapping edited/deleted areas)
+ * while preserving all intentional red markings, underlines, inks, and borders.
  */
-function stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs) {
+function stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs, removedHighlightAreas = []) {
   try {
     const outAnnots = outPage.node.lookup(PDFName.of('Annots'));
     const srcAnnots = srcPage?.node?.lookup(PDFName.of('Annots'));
@@ -82,30 +149,39 @@ function stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs) {
 
       const flagsObj = dict.lookup(PDFName.of('F'));
       const flags = typeof flagsObj?.asNumber === 'function' ? flagsObj.asNumber() : 0;
-      const isHiddenFlag = (flags & 2) !== 0 || (flags & 32) !== 0;
+      // Bit 1 (Invisible), Bit 2 (Hidden), Bit 32 (NoView), Bit 64 (ToggleNoView)
+      const isHiddenFlag = (flags & (1 | 2 | 32 | 64)) !== 0;
 
-      const srcOcRef = srcDict instanceof PDFDict ? srcDict.get(PDFName.of('OC')) : null;
-      const isHiddenOcg = srcOcRef && hiddenOcgRefs?.has(srcOcRef.toString());
+      const srcOcRaw = srcDict instanceof PDFDict ? srcDict.get(PDFName.of('OC')) : null;
+      const srcOcResolved = srcDict instanceof PDFDict ? srcDict.lookup(PDFName.of('OC')) : null;
+      const isHiddenOcg =
+        isOcDictHidden(srcOcRaw, hiddenOcgRefs) || isOcDictHidden(srcOcResolved, hiddenOcgRefs);
+
+      const caObj = dict.lookup(PDFName.of('CA'));
+      const ca = typeof caObj?.asNumber === 'function' ? caObj.asNumber() : 1;
+      const asObj = dict.lookup(PDFName.of('AS'));
+      const isAsOff = asObj instanceof PDFName && asObj.asString() === '/Off';
 
       const subtype = dict.lookup(PDFName.of('Subtype'));
       const subtypeStr = subtype instanceof PDFName ? subtype.asString() : '';
 
-      let isEmptyYellowHighlight = false;
+      let stripYellowHighlight = false;
       if (subtypeStr === '/Highlight') {
         const ap = dict.lookup(PDFName.of('AP'));
         const cArr = dict.lookup(PDFName.of('C'));
-        const isYellow =
-          cArr instanceof PDFArray &&
-          cArr.size() === 3 &&
-          (cArr.lookup(0)?.asNumber?.() ?? 0) > 0.7 &&
-          (cArr.lookup(1)?.asNumber?.() ?? 0) > 0.7 &&
-          (cArr.lookup(2)?.asNumber?.() ?? 1) < 0.45;
-        if (isYellow && !(ap instanceof PDFDict)) {
-          isEmptyYellowHighlight = true;
+        const isYellowOrDefault = !(cArr instanceof PDFArray) || isYellowPdfColorArray(cArr);
+        if (isYellowOrDefault) {
+          const apEmpty = isApAppearanceHiddenOrEmpty(dict, ap);
+          const rect = getAnnotPdfRect(dict);
+          const overlapsRemoved =
+            rect && removedHighlightAreas.some((area) => pdfRectsOverlap(rect, area, 4));
+          if (apEmpty || ca <= 0.02 || isAsOff || overlapsRemoved) {
+            stripYellowHighlight = true;
+          }
         }
       }
 
-      if (isHiddenFlag || isHiddenOcg || isEmptyYellowHighlight) {
+      if (isHiddenFlag || isHiddenOcg || ca <= 0.02 || isAsOff || stripYellowHighlight) {
         removedAny = true;
       } else {
         kept.push(refOrDict);
@@ -512,18 +588,44 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
     if (!pageSpec.isBlank) {
       const srcPage = srcDoc.getPage(pageSpec.sourcePageIndex);
       const hiddenPropNames = getHiddenPropertyNamesForPage(srcPage.node, hiddenOcgRefs);
-      stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs);
       const removedTextIds = new Set(pageSpec.removedTextIds || []);
       const removedImageIds = new Set(pageSpec.removedImageIds || []);
+      const removedHighlightIds = new Set(pageSpec.removedHighlightIds || []);
 
       const removedRawItems = [];
+      const removedHighlightAreas = [];
       for (const block of meta?.textBlocks || []) {
         if (removedTextIds.has(block.id)) {
           for (let r = 0; r < (block.rawItems || []).length; r++) {
-            removedRawItems.push({ ...block.rawItems[r], _blockId: block.id, _uid: `${block.id}-${r}` });
+            const ri = block.rawItems[r];
+            removedRawItems.push({ ...ri, _blockId: block.id, _uid: `${block.id}-${r}` });
+            if (Number.isFinite(ri.pdfX) && Number.isFinite(ri.pdfY)) {
+              const rw = positiveNum(ri.pdfWidth, 24, 1);
+              const rh = positiveNum(ri.pdfFontSize, 12, 1);
+              removedHighlightAreas.push({
+                id: `${block.id}-${r}`,
+                minX: ri.pdfX,
+                minY: ri.pdfY - rh * 0.25,
+                maxX: ri.pdfX + rw,
+                maxY: ri.pdfY + rh * 0.95,
+              });
+            }
           }
         }
       }
+      for (const hl of meta?.highlights || []) {
+        if (removedHighlightIds.has(hl.id) && Number.isFinite(hl.pdfX) && Number.isFinite(hl.pdfY)) {
+          removedHighlightAreas.push({
+            id: hl.id,
+            minX: hl.pdfX,
+            minY: hl.pdfY,
+            maxX: hl.pdfX + positiveNum(hl.pdfWidth, 20, 1),
+            maxY: hl.pdfY + positiveNum(hl.pdfHeight, 12, 1),
+          });
+        }
+      }
+
+      stripHiddenPageAnnotations(outPage, srcPage, hiddenOcgRefs, removedHighlightAreas);
       const removedImages = (meta?.images || []).filter((img) => removedImageIds.has(img.id));
 
       let streamRes = {
@@ -536,6 +638,7 @@ export async function exportEditedPdf({ originalPdfBytes, pagesState, pageMetada
         streamRes = editPageContentStream(outDoc, outPage, {
           removedRawTextItems: removedRawItems,
           removedImages,
+          removedHighlightAreas,
           hiddenOcgRefs,
           hiddenPropNames,
         });

@@ -73,9 +73,10 @@ function sampleCanvasBgAndFgColor(canvas, left, top, width, height, scale) {
     let fgR = 15;
     let fgG = 23;
     let fgB = 42;
-    const step = Math.max(1, Math.floor((sampleW * sampleH) / 600));
+    const totalPx = sampleW * sampleH;
+    const step = totalPx <= 4000 ? 1 : Math.max(1, Math.floor(totalPx / 2500));
 
-    for (let idx = 0; idx < sampleW * sampleH; idx += step) {
+    for (let idx = 0; idx < totalPx; idx += step) {
       const i = idx * 4;
       const r = imgData[i];
       const g = imgData[i + 1];
@@ -183,6 +184,38 @@ function drawErrorUnderlinesForCanvas(fc) {
   }
 }
 
+function drawSnapGuidesForCanvas(fc, guides = []) {
+  if (!fc || !guides || guides.length === 0) return;
+  const ctx = fc.contextContainer;
+  if (!ctx) return;
+  const retina = fc.getRetinaScaling ? fc.getRetinaScaling() : 1;
+  const vpt = fc.viewportTransform || [1, 0, 0, 1, 0, 0];
+  const zoomVal = vpt[0] || 1;
+  const wPx = (fc.width || 612) * retina;
+  const hPx = (fc.height || 792) * retina;
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = Math.max(1, retina);
+  ctx.setLineDash([4 * retina, 3 * retina]);
+
+  for (const g of guides) {
+    ctx.beginPath();
+    if (g.type === 'v') {
+      const xPx = g.pos * zoomVal * retina;
+      ctx.moveTo(xPx, 0);
+      ctx.lineTo(xPx, hPx);
+    } else if (g.type === 'h') {
+      const yPx = g.pos * zoomVal * retina;
+      ctx.moveTo(0, yPx);
+      ctx.lineTo(wPx, yPx);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 export default function PdfPageCanvas({
   pageSpec,
   pageIndex,
@@ -190,6 +223,7 @@ export default function PdfPageCanvas({
   metadata,
   zoom,
   sharpeningLevel = 'ultra',
+  gridSettings = { enabled: false, snap: true, size: 16 },
   activeTool,
   activeShapeType,
   drawSettings,
@@ -212,17 +246,22 @@ export default function PdfPageCanvas({
   const shapeTypeRef = useRef(activeShapeType);
   const drawSettingsRef = useRef(drawSettings);
   const sharpRef = useRef(sharpeningLevel);
+  const gridRef = useRef(gridSettings);
+  const snapGuidesRef = useRef([]);
   const dragDraftRef = useRef(null);
   const visualMetaRef = useRef(null);
   const removedTextIdsRef = useRef(pageSpec.removedTextIds || []);
+  const pageDimsRef = useRef({ pageW: 612, pageH: 792 });
 
   const [hoveredBlockId, setHoveredBlockId] = useState(null);
   const [hoveredImgId, setHoveredImgId] = useState(null);
+  const [hoveredHlId, setHoveredHlId] = useState(null);
 
   toolRef.current = activeTool;
   shapeTypeRef.current = activeShapeType;
   drawSettingsRef.current = drawSettings;
   sharpRef.current = sharpeningLevel;
+  gridRef.current = gridSettings;
 
   const sharpPreset = useMemo(
     () => SHARPENING_PRESETS.find((s) => s.id === sharpeningLevel) || SHARPENING_PRESETS[2],
@@ -236,6 +275,7 @@ export default function PdfPageCanvas({
   const pageH = isRotated90
     ? (metadata?.width || pageSpec.width || 612)
     : (metadata?.height || pageSpec.height || 792);
+  pageDimsRef.current = { pageW, pageH };
 
   const visualMeta = useMemo(() => {
     if (!metadata) return null;
@@ -276,7 +316,25 @@ export default function PdfPageCanvas({
       };
     });
 
-    return { ...metadata, textBlocks, images };
+    const highlights = (metadata.highlights || []).map((hl) => {
+      const corners = [
+        [hl.pdfX, hl.pdfY],
+        [hl.pdfX + hl.pdfWidth, hl.pdfY],
+        [hl.pdfX, hl.pdfY + hl.pdfHeight],
+        [hl.pdfX + hl.pdfWidth, hl.pdfY + hl.pdfHeight],
+      ].map(([px, py]) => vp.convertToViewportPoint(px, py));
+      const xs = corners.map((c) => c[0]);
+      const ys = corners.map((c) => c[1]);
+      return {
+        ...hl,
+        left: Math.min(...xs),
+        top: Math.min(...ys),
+        width: Math.max(...xs) - Math.min(...xs),
+        height: Math.max(...ys) - Math.min(...ys),
+      };
+    });
+
+    return { ...metadata, textBlocks, images, highlights };
   }, [metadata, pageSpec.rotationDelta, pdfjsPage]);
 
   visualMetaRef.current = visualMeta;
@@ -474,7 +532,29 @@ export default function PdfPageCanvas({
 
         const removedTxt = new Set(pageSpec.removedTextIds || []);
         const removedImg = new Set(pageSpec.removedImageIds || []);
+        const removedHl = new Set(pageSpec.removedHighlightIds || []);
         const scaleMult = baseCanvas.width / pageW;
+
+        if (visualMeta && removedHl.size > 0) {
+          for (const hl of visualMeta.highlights || []) {
+            if (!removedHl.has(hl.id)) continue;
+            const { bgColor } = sampleCanvasBgAndFgColor(
+              baseCanvas,
+              hl.left,
+              hl.top,
+              hl.width,
+              hl.height,
+              zoom
+            );
+            mCtx.fillStyle = bgColor;
+            mCtx.fillRect(
+              (hl.left - 1) * scaleMult,
+              (hl.top - 1) * scaleMult,
+              (hl.width + 2) * scaleMult,
+              (hl.height + 2) * scaleMult
+            );
+          }
+        }
 
         if (visualMeta && removedTxt.size > 0) {
           for (const block of visualMeta.textBlocks || []) {
@@ -533,6 +613,7 @@ export default function PdfPageCanvas({
     pageSpec.rotationDelta,
     pageSpec.removedTextIds,
     pageSpec.removedImageIds,
+    pageSpec.removedHighlightIds,
     zoom,
     pageW,
     pageH,
@@ -579,9 +660,117 @@ export default function PdfPageCanvas({
     };
 
     const handleModified = () => {
+      snapGuidesRef.current = [];
       if (isInternalSyncRef.current) return;
       notifySelection();
       commitFabricChanges();
+    };
+
+    const handleObjectMoving = (opt) => {
+      const obj = opt?.target;
+      const gCfg = gridRef.current;
+      if (!obj || !gCfg?.snap) {
+        snapGuidesRef.current = [];
+        return;
+      }
+
+      const guides = [];
+      const threshold = 5;
+      const w = (obj.width || 0) * (obj.scaleX || 1);
+      const h = (obj.height || 0) * (obj.scaleY || 1);
+      let nextLeft = obj.left || 0;
+      let nextTop = obj.top || 0;
+      let snappedX = false;
+      let snappedY = false;
+
+      // 1. Smart alignment guides to page center, other Fabric objects, and existing PDF text blocks
+      const { pageW: curW, pageH: curH } = pageDimsRef.current;
+      const xTargets = [curW / 2];
+      const yTargets = [curH / 2];
+
+      for (const other of fc.getObjects()) {
+        if (other === obj || other.visible === false) continue;
+        const ow = (other.width || 0) * (other.scaleX || 1);
+        const oh = (other.height || 0) * (other.scaleY || 1);
+        xTargets.push(other.left || 0, (other.left || 0) + ow / 2, (other.left || 0) + ow);
+        yTargets.push(other.top || 0, (other.top || 0) + oh / 2, (other.top || 0) + oh);
+      }
+
+      const vMeta = visualMetaRef.current;
+      const removedSet = new Set(removedTextIdsRef.current || []);
+      if (vMeta?.textBlocks) {
+        for (const b of vMeta.textBlocks) {
+          if (removedSet.has(b.id)) continue;
+          xTargets.push(b.left, b.left + b.width / 2);
+          yTargets.push(b.top);
+        }
+      }
+
+      const objXs = [
+        { offset: 0, val: nextLeft },
+        { offset: w / 2, val: nextLeft + w / 2 },
+        { offset: w, val: nextLeft + w },
+      ];
+      let bestDx = threshold + 0.01;
+      let bestGuideX = null;
+      for (const cand of objXs) {
+        for (const tx of xTargets) {
+          const d = Math.abs(cand.val - tx);
+          if (d < bestDx) {
+            bestDx = d;
+            nextLeft = tx - cand.offset;
+            bestGuideX = tx;
+            snappedX = true;
+          }
+        }
+      }
+      if (snappedX && bestGuideX !== null) {
+        guides.push({ type: 'v', pos: bestGuideX });
+      }
+
+      const objYs = [
+        { offset: 0, val: nextTop },
+        { offset: h / 2, val: nextTop + h / 2 },
+        { offset: h, val: nextTop + h },
+      ];
+      let bestDy = threshold + 0.01;
+      let bestGuideY = null;
+      for (const cand of objYs) {
+        for (const ty of yTargets) {
+          const d = Math.abs(cand.val - ty);
+          if (d < bestDy) {
+            bestDy = d;
+            nextTop = ty - cand.offset;
+            bestGuideY = ty;
+            snappedY = true;
+          }
+        }
+      }
+      if (snappedY && bestGuideY !== null) {
+        guides.push({ type: 'h', pos: bestGuideY });
+      }
+
+      // 2. Snap-to-grid when Grid overlay is enabled
+      if (gCfg.enabled && gCfg.size >= 4) {
+        const step = gCfg.size;
+        if (!snappedX) {
+          const gx = Math.round(nextLeft / step) * step;
+          if (Math.abs(gx - nextLeft) <= threshold) {
+            nextLeft = gx;
+            guides.push({ type: 'v', pos: gx });
+          }
+        }
+        if (!snappedY) {
+          const gy = Math.round(nextTop / step) * step;
+          if (Math.abs(gy - nextTop) <= threshold) {
+            nextTop = gy;
+            guides.push({ type: 'h', pos: gy });
+          }
+        }
+      }
+
+      obj.set({ left: nextLeft, top: nextTop });
+      snapGuidesRef.current = guides;
     };
 
     const handleTextChanged = () => {
@@ -670,39 +859,28 @@ export default function PdfPageCanvas({
       onClickTextError?.(null);
 
       if (t === 'addText') {
-        const curPreset =
-          SHARPENING_PRESETS.find((s) => s.id === sharpRef.current) || SHARPENING_PRESETS[2];
-        const fontOpt = resolveFontOption(DEFAULT_TEXT_STYLE.nexFontId);
-        const tb = new fabric.Textbox('Type text here', {
+        fc.selection = false;
+        const previewBox = new fabric.Rect({
           left: pointer.x,
-          top: pointer.y - 10,
-          width: 220,
-          fontSize: DEFAULT_TEXT_STYLE.fontSize,
-          fontWeight: DEFAULT_TEXT_STYLE.fontWeight,
-          fontStyle: DEFAULT_TEXT_STYLE.fontStyle,
-          fill: DEFAULT_TEXT_STYLE.fill,
-          fontFamily: fontOpt.cssFamily,
-          nexFontId: fontOpt.id,
-          nexOriginalFormat: { ...DEFAULT_TEXT_STYLE },
-          nexIgnoredErrors: [],
-          nexKind: 'text',
-          lineHeight: DEFAULT_TEXT_STYLE.lineHeight,
-          charSpacing: DEFAULT_TEXT_STYLE.charSpacing,
-          objectCaching: !curPreset.disableCache,
-          noScaleCache: curPreset.disableCache,
-          borderColor: '#22d3ee',
-          cornerColor: '#8b5cf6',
-          cornerStyle: 'circle',
-          transparentCorners: false,
+          top: pointer.y,
+          width: 4,
+          height: 28,
+          fill: 'rgba(34, 211, 238, 0.08)',
+          stroke: '#22d3ee',
+          strokeWidth: 1.5,
+          strokeDashArray: [4, 3],
+          selectable: false,
+          evented: false,
+          nexKind: 'draft',
         });
-        fc.add(tb);
-        fc.setActiveObject(tb);
-        tb.enterEditing();
-        tb.selectAll();
-        fc.renderAll();
-        notifySelection();
-        commitFabricChanges();
-        onSelectTool?.('select');
+        fc.add(previewBox);
+        dragDraftRef.current = {
+          tool: 'addText',
+          shapeType: 'textbox',
+          startX: pointer.x,
+          startY: pointer.y,
+          obj: previewBox,
+        };
         return;
       }
 
@@ -828,6 +1006,8 @@ export default function PdfPageCanvas({
 
       if (tool === 'highlight') {
         obj.set({ left: minX, top: minY, width: Math.max(6, w), height: Math.max(14, h) });
+      } else if (tool === 'addText') {
+        obj.set({ left: minX, top: minY, width: Math.max(24, w), height: Math.max(28, h) });
       } else if (tool === 'underline' || (tool === 'shapes' && shapeType === 'line')) {
         obj.set({ x1: startX, y1: startY, x2: p.x, y2: tool === 'underline' ? startY : p.y });
       } else if (tool === 'shapes' && shapeType === 'arrow') {
@@ -844,12 +1024,56 @@ export default function PdfPageCanvas({
     };
 
     const handleMouseUp = (opt) => {
+      snapGuidesRef.current = [];
       const draft = dragDraftRef.current;
       if (!draft) return;
       dragDraftRef.current = null;
       const p = fc.getPointer(opt.e);
       const dist = Math.hypot(p.x - draft.startX, p.y - draft.startY);
       let finalObj = draft.obj;
+
+      if (draft.tool === 'addText') {
+        fc.remove(draft.obj);
+        const curPreset =
+          SHARPENING_PRESETS.find((s) => s.id === sharpRef.current) || SHARPENING_PRESETS[2];
+        const fontOpt = resolveFontOption(DEFAULT_TEXT_STYLE.nexFontId);
+        const dragW = Math.abs(p.x - draft.startX);
+        const left = dist < 8 ? draft.startX : Math.min(draft.startX, p.x);
+        const top = dist < 8 ? draft.startY - 10 : Math.min(draft.startY, p.y);
+        const width = dist < 8 ? 220 : Math.max(90, dragW);
+        const tb = new fabric.Textbox('Type text here', {
+          left,
+          top,
+          width,
+          fontSize: DEFAULT_TEXT_STYLE.fontSize,
+          fontWeight: DEFAULT_TEXT_STYLE.fontWeight,
+          fontStyle: DEFAULT_TEXT_STYLE.fontStyle,
+          fill: DEFAULT_TEXT_STYLE.fill,
+          fontFamily: fontOpt.cssFamily,
+          nexFontId: fontOpt.id,
+          nexOriginalFormat: { ...DEFAULT_TEXT_STYLE },
+          nexIgnoredErrors: [],
+          nexKind: 'text',
+          lineHeight: DEFAULT_TEXT_STYLE.lineHeight,
+          charSpacing: DEFAULT_TEXT_STYLE.charSpacing,
+          objectCaching: !curPreset.disableCache,
+          noScaleCache: curPreset.disableCache,
+          borderColor: '#22d3ee',
+          cornerColor: '#8b5cf6',
+          cornerStyle: 'circle',
+          transparentCorners: false,
+        });
+        fc.add(tb);
+        fc.setActiveObject(tb);
+        fc.selection = true;
+        tb.enterEditing();
+        tb.selectAll();
+        fc.renderAll();
+        notifySelection();
+        commitFabricChanges();
+        onSelectTool?.('select');
+        return;
+      }
 
       if (dist < 8) {
         // Prevent accidental single clicks in Highlight/Underline mode from dropping unwanted yellow boxes
@@ -894,11 +1118,13 @@ export default function PdfPageCanvas({
 
     const handleAfterRender = () => {
       drawErrorUnderlinesForCanvas(fc);
+      drawSnapGuidesForCanvas(fc, snapGuidesRef.current);
     };
 
     fc.on('selection:created', handleSelection);
     fc.on('selection:updated', handleSelection);
     fc.on('selection:cleared', handleCleared);
+    fc.on('object:moving', handleObjectMoving);
     fc.on('object:modified', handleModified);
     fc.on('text:changed', handleTextChanged);
     fc.on('text:selection:changed', handleTextSelectionChanged);
@@ -1348,7 +1574,7 @@ export default function PdfPageCanvas({
     const tb = new fabric.Textbox(block.text, {
       left: block.left,
       top: block.top,
-      width: Math.max(block.width + 24, 90),
+      width: Math.max(block.width + 28, 90),
       fontSize: preservedSize,
       fontFamily: fontOpt.cssFamily,
       fontWeight: preservedWeight,
@@ -1444,12 +1670,17 @@ export default function PdfPageCanvas({
 
   const removedTxtSet = new Set(pageSpec.removedTextIds || []);
   const removedImgSet = new Set(pageSpec.removedImageIds || []);
+  const removedHlSet = new Set(pageSpec.removedHighlightIds || []);
   const showTextHitboxes =
     !pageSpec.isBlank &&
     (activeTool === 'editText' || activeTool === 'deleteObject' || activeTool === 'eraser');
   const showImageHitboxes =
     !pageSpec.isBlank &&
     (activeTool === 'select' || activeTool === 'deleteObject' || activeTool === 'eraser');
+  const showHighlightHitboxes =
+    !pageSpec.isBlank && (activeTool === 'deleteObject' || activeTool === 'eraser');
+
+  const gridSpacingPx = Math.max(4, (gridSettings?.size || 16) * zoom);
 
   return (
     <div
@@ -1477,9 +1708,59 @@ export default function PdfPageCanvas({
         <canvas ref={baseCanvasRef} className="block pointer-events-none select-none" />
         <canvas ref={maskCanvasRef} className="absolute inset-0 pointer-events-none select-none" />
 
+        {/* Non-printing alignment grid overlay (editor-only, never exported to PDF) */}
+        {gridSettings?.enabled && (
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 z-[5] pointer-events-none"
+            style={{
+              backgroundImage:
+                'linear-gradient(to right, rgba(6, 182, 212, 0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(6, 182, 212, 0.22) 1px, transparent 1px)',
+              backgroundSize: `${gridSpacingPx}px ${gridSpacingPx}px`,
+            }}
+          />
+        )}
+
         <div className="absolute inset-0 z-10">
           <canvas ref={fabricElRef} />
         </div>
+
+        {showHighlightHitboxes && visualMeta?.highlights && visualMeta.highlights.length > 0 && (
+          <div className="absolute inset-0 z-[18] pointer-events-none">
+            {visualMeta.highlights
+              .filter((hl) => !removedHlSet.has(hl.id))
+              .map((hl) => {
+                const isHover = hoveredHlId === hl.id;
+                return (
+                  <button
+                    key={hl.id}
+                    type="button"
+                    onMouseEnter={() => setHoveredHlId(hl.id)}
+                    onMouseLeave={() => setHoveredHlId(null)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCommitPageUpdate(pageSpec.id, {
+                        removedHighlightIds: [...(pageSpec.removedHighlightIds || []), hl.id],
+                      });
+                      onToast('Yellow highlight permanently removed from PDF data', 'success', 2200);
+                    }}
+                    title="Click to permanently remove this PDF highlight"
+                    style={{
+                      left: `${hl.left * zoom - 2}px`,
+                      top: `${hl.top * zoom - 2}px`,
+                      width: `${Math.max(12, hl.width * zoom + 4)}px`,
+                      height: `${Math.max(10, hl.height * zoom + 4)}px`,
+                    }}
+                    className={`pointer-events-auto absolute rounded-sm transition-all ${
+                      isHover
+                        ? 'bg-rose-500/25 border-2 border-rose-400 shadow-[0_0_12px_rgba(244,63,94,0.45)]'
+                        : 'border border-dashed border-amber-500/70 bg-amber-300/10'
+                    }`}
+                  />
+                );
+              })}
+          </div>
+        )}
 
         {showTextHitboxes && visualMeta?.textBlocks && (
           <div className="absolute inset-0 z-20 pointer-events-none">

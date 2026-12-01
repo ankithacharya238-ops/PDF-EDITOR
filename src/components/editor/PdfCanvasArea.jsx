@@ -10,6 +10,7 @@ export default function PdfCanvasArea({
   pageMetadataMap,
   zoom,
   sharpeningLevel,
+  gridSettings,
   activeTool,
   activeShapeType,
   drawSettings,
@@ -113,6 +114,7 @@ export default function PdfCanvasArea({
               metadata={metadata}
               zoom={zoom}
               sharpeningLevel={sharpeningLevel}
+              gridSettings={gridSettings}
               activeTool={activeTool}
               activeShapeType={activeShapeType}
               drawSettings={drawSettings}

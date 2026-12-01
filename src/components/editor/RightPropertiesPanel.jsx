@@ -15,10 +15,12 @@ import {
   Copy,
   Eraser,
   FilePlus2,
+  Grid3x3,
   Highlighter,
   ImagePlus,
   Italic,
   Lock,
+  Magnet,
   RotateCcw,
   RotateCw,
   Search,
@@ -45,6 +47,8 @@ export default function RightPropertiesPanel({
   activeTool,
   sharpeningLevel,
   onChangeSharpeningLevel,
+  gridSettings,
+  onChangeGridSettings,
   drawSettings,
   onChangeDrawSettings,
   onUpdateSelected,
@@ -168,6 +172,83 @@ export default function RightPropertiesPanel({
           {SHARPENING_PRESETS.find((s) => s.id === sharpeningLevel)?.desc} — prevents blurry canvas text.
         </p>
       </div>
+
+      {/* GRID & SNAP ALIGNMENT TOOL (non-printing editor guide) */}
+      {gridSettings && onChangeGridSettings && (
+        <div className="rounded-xl bg-slate-900/75 border border-white/10 p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-cyan-200 flex items-center gap-1.5">
+              <Grid3x3 className="w-3.5 h-3.5 text-cyan-300" />
+              Grid & Alignment Guides
+            </span>
+            <span className="text-[9px] font-mono uppercase tracking-wider text-slate-400">
+              No Print
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => onChangeGridSettings({ enabled: !gridSettings.enabled })}
+              className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-[11px] font-medium border transition-colors ${
+                gridSettings.enabled
+                  ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                  : 'bg-slate-950/70 border-white/10 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Grid3x3 className="w-3 h-3" />
+              {gridSettings.enabled ? 'Grid On' : 'Show Grid'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeGridSettings({ snap: !gridSettings.snap })}
+              className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-[11px] font-medium border transition-colors ${
+                gridSettings.snap
+                  ? 'bg-violet-500/25 border-violet-400/50 text-violet-200'
+                  : 'bg-slate-950/70 border-white/10 text-slate-400 hover:text-white'
+              }`}
+              title="Snap to grid & smart alignment guides"
+            >
+              <Magnet className="w-3 h-3" />
+              {gridSettings.snap ? 'Snap On' : 'Snap Off'}
+            </button>
+          </div>
+
+          {gridSettings.enabled && (
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[10px] text-slate-400">Spacing</span>
+              <div className="flex items-center gap-1">
+                {[8, 12, 16, 24, 32].map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => onChangeGridSettings({ size: sz })}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                      gridSettings.size === sz
+                        ? 'bg-cyan-500/30 text-cyan-200 border border-cyan-400/50'
+                        : 'bg-slate-950/70 text-slate-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    {sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {selectedObject && (
+            <button
+              type="button"
+              onClick={onMatchAbove}
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-950/80 hover:bg-white/10 border border-white/10 hover:border-cyan-400/50 text-[11px] font-medium text-slate-200 hover:text-cyan-200 transition-colors"
+              title="Align selected item to the exact starting position of the line above"
+            >
+              <ArrowUpToLine className="w-3 h-3 text-cyan-300" />
+              Match Above
+            </button>
+          )}
+        </div>
+      )}
 
       {/* TEXT PROPERTIES */}
       {selectedObject?.kind === 'text' && (

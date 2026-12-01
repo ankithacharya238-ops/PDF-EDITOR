@@ -510,6 +510,156 @@ async function runTests() {
     /missing or empty/i
   );
 
+  console.log('7. Testing permanent removal of OCMD/zero-alpha/AS-Off/removed-area yellow highlights while preserving red markings...');
+  const hlDoc = await PDFDocument.create();
+  const hlFont = await hlDoc.embedFont(StandardFonts.Helvetica);
+  const hlp1 = hlDoc.addPage([612, 792]);
+  // Visible text + red line + yellow stream highlight rect behind EDITED_TEXT + zero-alpha yellow rect
+  hlp1.drawText('EDITED_TEXT', { x: 72, y: 700, size: 14, font: hlFont });
+  hlp1.drawText('KEEP_PAGE_ONE_TEXT', { x: 72, y: 650, size: 14, font: hlFont });
+  hlp1.drawLine({ start: { x: 72, y: 610 }, end: { x: 220, y: 610 }, thickness: 2, color: rgb(0.95, 0.1, 0.1) });
+
+  const gsZeroRef = hlDoc.context.register(hlDoc.context.obj({ Type: 'ExtGState', ca: 0 }));
+  const offOcg = hlDoc.context.register(hlDoc.context.obj({ Type: 'OCG', Name: 'HiddenOCG' }));
+  const ocmdDict = hlDoc.context.register(
+    hlDoc.context.obj({ Type: 'OCMD', OCGs: [offOcg], P: 'AnyOn' })
+  );
+  hlDoc.catalog.set(
+    PDFName.of('OCProperties'),
+    hlDoc.context.obj({ OCGs: [offOcg], D: { BaseState: 'ON', OFF: [offOcg] } })
+  );
+  const hlRes = hlp1.node.lookup(PDFName.of('Resources'));
+  hlRes.set(PDFName.of('ExtGState'), hlDoc.context.obj({ GS0: gsZeroRef }));
+  hlRes.set(PDFName.of('Properties'), hlDoc.context.obj({ M0: ocmdDict }));
+
+  const yellowRectStream = hlDoc.context.flateStream(
+    Buffer.from(
+      'q 1 1 0 rg 70 695 110 20 re f Q\n' +
+        'q /GS0 gs 1 1 0 rg 70 500 120 18 re f Q\n' +
+        'q /OC /M0 BDC 1 1 0 rg 70 460 120 18 re f EMC Q\n',
+      'latin1'
+    )
+  );
+  const baseHlContents = hlp1.node.Contents();
+  hlp1.node.set(
+    PDFName.of('Contents'),
+    hlDoc.context.obj([baseHlContents, hlDoc.context.register(yellowRectStream)])
+  );
+
+  // Annotations: OCMD yellow highlight, zero-CA yellow highlight, AS=/Off yellow highlight, ToggleNoView yellow, and intentional Red Highlight + Red Ink
+  const aOcmd = hlDoc.context.register(
+    hlDoc.context.obj({ Type: 'Annot', Subtype: 'Highlight', Rect: [60, 400, 180, 420], C: [1, 1, 0], OC: ocmdDict, F: 4 })
+  );
+  const aZeroCa = hlDoc.context.register(
+    hlDoc.context.obj({ Type: 'Annot', Subtype: 'Highlight', Rect: [60, 360, 180, 380], C: [1, 1, 0], CA: 0, F: 4 })
+  );
+  const emptyApStream = hlDoc.context.register(hlDoc.context.flateStream(Buffer.from('1 1 0 rg 0 0 10 10 re f', 'latin1')));
+  const aAsOff = hlDoc.context.register(
+    hlDoc.context.obj({
+      Type: 'Annot',
+      Subtype: 'Highlight',
+      Rect: [60, 320, 180, 340],
+      C: [1, 1, 0],
+      AP: { N: { On: emptyApStream, Off: emptyApStream } },
+      AS: 'Off',
+      F: 4,
+    })
+  );
+  const aToggleNoView = hlDoc.context.register(
+    hlDoc.context.obj({ Type: 'Annot', Subtype: 'Highlight', Rect: [60, 280, 180, 300], C: [1, 1, 0], F: 64 })
+  );
+  const aRemovedExplicit = hlDoc.context.register(
+    hlDoc.context.obj({
+      Type: 'Annot',
+      Subtype: 'Highlight',
+      Rect: [200, 645, 340, 668],
+      C: [1, 1, 0],
+      AP: { N: emptyApStream },
+      F: 4,
+    })
+  );
+  const aRedIntentional = hlDoc.context.register(
+    hlDoc.context.obj({
+      Type: 'Annot',
+      Subtype: 'Ink',
+      Rect: [70, 590, 220, 620],
+      C: [1, 0, 0],
+      F: 4,
+    })
+  );
+  hlp1.node.set(
+    PDFName.of('Annots'),
+    hlDoc.context.obj([aOcmd, aZeroCa, aAsOff, aToggleNoView, aRemovedExplicit, aRedIntentional])
+  );
+
+  const hlOrigBytes = await hlDoc.save();
+  const { bytes: hlOutBytes } = await exportEditedPdf({
+    originalPdfBytes: hlOrigBytes,
+    pagesState: [
+      {
+        id: 'hlp1',
+        isBlank: false,
+        sourcePageIndex: 0,
+        width: 612,
+        height: 792,
+        rotationDelta: 0,
+        removedTextIds: ['hb0'],
+        removedImageIds: [],
+        removedHighlightIds: ['hl-explicit-0'],
+        fabricJson: {
+          version: '5.3.0',
+          objects: [
+            {
+              type: 'textbox',
+              left: 72,
+              top: 78,
+              width: 220,
+              fontSize: 14,
+              nexFontId: 'Helvetica',
+              fill: '#0f172a',
+              text: 'UPDATED_CLEAN_TEXT',
+            },
+          ],
+        },
+      },
+    ],
+    pageMetadataMap: {
+      0: {
+        width: 612,
+        height: 792,
+        textBlocks: [
+          {
+            id: 'hb0',
+            rawItems: [{ str: 'EDITED_TEXT', pdfX: 72, pdfY: 700, pdfWidth: 96, pdfFontSize: 14 }],
+          },
+        ],
+        images: [],
+        highlights: [
+          { id: 'hl-explicit-0', pdfX: 200, pdfY: 645, pdfWidth: 140, pdfHeight: 23 },
+        ],
+      },
+    },
+  });
+
+  const hlReloaded = await PDFDocument.load(hlOutBytes);
+  const hlOutPage = hlReloaded.getPage(0);
+  const hlOutStream = decodeAllPageStreams(hlOutPage);
+  assert.ok(
+    !hlOutStream.includes('70 695 110 20 re f') &&
+      !hlOutStream.includes('70 500 120 18 re f') &&
+      !hlOutStream.includes('70 460 120 18 re f'),
+    'All hidden/removed yellow highlight stream paths must be permanently deleted'
+  );
+  assert.ok(/0\.95\d*\s+0\.1\d*\s+0\.1\d*\s+RG/.test(hlOutStream), 'Intentional red line in stream must stay');
+  const hlOutAnnots = hlOutPage.node.lookup(PDFName.of('Annots'));
+  assert.ok(hlOutAnnots instanceof PDFArray && hlOutAnnots.size() === 1, 'Only intentional red Ink annotation must remain');
+  assert.equal(hlOutAnnots.lookup(0).lookup(PDFName.of('Subtype')).asString(), '/Ink');
+
+  const hlParsed = await extractPdfJsText(hlOutBytes);
+  assert.ok(!hlParsed.pagesText[0].includes('EDITED_TEXT'));
+  assert.ok(hlParsed.pagesText[0].includes('UPDATED_CLEAN_TEXT'));
+  assert.ok(hlParsed.pagesText[0].includes('KEEP_PAGE_ONE_TEXT'));
+
   console.log('All NexPDF end-to-end engine + PDF.js round-trip tests passed:', stats);
 }
 

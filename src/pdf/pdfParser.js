@@ -269,11 +269,46 @@ export async function extractPageMetadata(page, pageIndex) {
     }
   }
 
+  // Extract existing yellow Highlight annotations so users can explicitly delete/erase them
+  const highlights = [];
+  try {
+    const annots = await page.getAnnotations({ intent: 'display' });
+    for (const ann of annots || []) {
+      if (ann?.subtype !== 'Highlight' || !Array.isArray(ann.rect) || ann.rect.length < 4) continue;
+      const col = ann.color;
+      const isYellow =
+        col && col.length >= 3 && col[0] >= 170 && col[1] >= 165 && col[2] <= 125 && col[0] - col[2] >= 75;
+      if (!isYellow) continue;
+      const [rx1, ry1, rx2, ry2] = ann.rect;
+      const pdfX = Math.min(rx1, rx2);
+      const pdfY = Math.min(ry1, ry2);
+      const pdfWidth = Math.max(4, Math.abs(rx2 - rx1));
+      const pdfHeight = Math.max(4, Math.abs(ry2 - ry1));
+      const p1 = viewport.convertToViewportPoint(pdfX, pdfY);
+      const p2 = viewport.convertToViewportPoint(pdfX + pdfWidth, pdfY + pdfHeight);
+      highlights.push({
+        id: `pdf-hl-${pageIndex}-${highlights.length}`,
+        pageIndex,
+        left: Math.min(p1[0], p2[0]),
+        top: Math.min(p1[1], p2[1]),
+        width: Math.abs(p2[0] - p1[0]),
+        height: Math.abs(p2[1] - p1[1]),
+        pdfX,
+        pdfY,
+        pdfWidth,
+        pdfHeight,
+      });
+    }
+  } catch {
+    // ignore annotation extraction fallback
+  }
+
   return {
     width: viewport.width,
     height: viewport.height,
     rotation: page.rotate || 0,
     textBlocks,
     images,
+    highlights,
   };
 }

@@ -231,6 +231,51 @@ function getDecodedPageContentString(page) {
 }
 
 /**
+ * Evaluates whether an OCG or OCMD dictionary is hidden given `hiddenOcgRefs`.
+ */
+function isOcDictHidden(ocObj, hiddenOcgRefs) {
+  if (!ocObj || !hiddenOcgRefs || hiddenOcgRefs.size === 0) return false;
+  if (ocObj instanceof PDFRef) {
+    return hiddenOcgRefs.has(ocObj.toString());
+  }
+  if (!(ocObj instanceof PDFDict)) return false;
+
+  const type = ocObj.lookup(PDFName.of('Type'));
+  const typeStr = type instanceof PDFName ? type.asString() : '';
+  if (typeStr === '/OCMD') {
+    const policy = ocObj.lookup(PDFName.of('P'));
+    const policyStr = policy instanceof PDFName ? policy.asString() : '/AnyOn';
+    const refs = [];
+    const ocgsVal = ocObj.get(PDFName.of('OCGs'));
+    if (ocgsVal instanceof PDFRef) {
+      refs.push(ocgsVal.toString());
+    } else {
+      const ocgsArr = ocObj.lookup(PDFName.of('OCGs'));
+      if (ocgsArr instanceof PDFArray) {
+        for (let i = 0; i < ocgsArr.size(); i++) {
+          const r = ocgsArr.get(i);
+          if (r instanceof PDFRef) refs.push(r.toString());
+        }
+      }
+    }
+    if (refs.length === 0) return false;
+    const anyHidden = refs.some((tag) => hiddenOcgRefs.has(tag));
+    const allHidden = refs.every((tag) => hiddenOcgRefs.has(tag));
+    const anyVisible = refs.some((tag) => !hiddenOcgRefs.has(tag));
+    const allVisible = refs.every((tag) => !hiddenOcgRefs.has(tag));
+
+    if (policyStr === '/AllOn') return !allVisible;
+    if (policyStr === '/AnyOff') return anyHidden;
+    if (policyStr === '/AllOff') return allVisible ? false : anyVisible === false;
+    // Default /AnyOn
+    return !anyVisible;
+  }
+  return false;
+}
+
+export { isOcDictHidden };
+
+/**
  * Returns a Set of PDFRef tags (`.toString()`) for Optional Content Groups (OCGs)
  * that are turned OFF in the source document's OCProperties so hidden layers don't
  * unexpectedly become visible after copyPages().
@@ -273,6 +318,29 @@ export function getHiddenOcgRefSet(srcDoc) {
       }
     }
 
+    // Usage Application dictionaries (/AS) with /Event /View overriding /OFF
+    const asArr = defaultCfg.lookup(PDFName.of('AS'));
+    if (asArr instanceof PDFArray) {
+      for (let i = 0; i < asArr.size(); i++) {
+        const usage = asArr.lookup(i);
+        if (!(usage instanceof PDFDict)) continue;
+        const ev = usage.lookup(PDFName.of('Event'));
+        const evStr = ev instanceof PDFName ? ev.asString() : '';
+        if (evStr === '/Print' || evStr === '/Export') {
+          // Print/Export-only OCGs should not appear when not visible in View
+          const uOcgs = usage.lookup(PDFName.of('OCGs'));
+          if (uOcgs instanceof PDFArray) {
+            for (let j = 0; j < uOcgs.size(); j++) {
+              const r = uOcgs.get(j);
+              if (r instanceof PDFRef && !onSet.has(r.toString())) {
+                hiddenRefs.add(r.toString());
+              }
+            }
+          }
+        }
+      }
+    }
+
     if (baseOff) {
       for (const ref of allOcgRefs) {
         if (!onSet.has(ref.toString())) hiddenRefs.add(ref.toString());
@@ -293,7 +361,8 @@ export function getHiddenPropertyNamesForPage(pageNode, hiddenOcgRefs) {
     const props = res.lookup(PDFName.of('Properties'));
     if (!(props instanceof PDFDict)) return hiddenPropNames;
     for (const [k, v] of props.entries()) {
-      if (v instanceof PDFRef && hiddenOcgRefs.has(v.toString())) {
+      const resolved = props.lookup(k);
+      if (isOcDictHidden(v, hiddenOcgRefs) || isOcDictHidden(resolved, hiddenOcgRefs)) {
         hiddenPropNames.add(k.asString());
       }
     }
@@ -303,14 +372,62 @@ export function getHiddenPropertyNamesForPage(pageNode, hiddenOcgRefs) {
   return hiddenPropNames;
 }
 
+function isYellowRgbTuple(r, g, b) {
+  return r >= 0.72 && g >= 0.68 && b <= 0.45 && r - b >= 0.35 && g - b >= 0.3;
+}
+
+function isYellowCmykTuple(c, m, y, k) {
+  return c <= 0.25 && m <= 0.3 && y >= 0.45 && k <= 0.25;
+}
+
+function buildExtGStateMap(resourcesDict) {
+  const map = new Map();
+  try {
+    if (!(resourcesDict instanceof PDFDict)) return map;
+    const gsDict = resourcesDict.lookup(PDFName.of('ExtGState'));
+    if (!(gsDict instanceof PDFDict)) return map;
+    for (const [k] of gsDict.entries()) {
+      const entry = gsDict.lookup(k);
+      if (!(entry instanceof PDFDict)) continue;
+      const caObj = entry.lookup(PDFName.of('ca'));
+      const CAObj = entry.lookup(PDFName.of('CA'));
+      const bmObj = entry.lookup(PDFName.of('BM'));
+      map.set(k.asString(), {
+        ca: typeof caObj?.asNumber === 'function' ? caObj.asNumber() : undefined,
+        CA: typeof CAObj?.asNumber === 'function' ? CAObj.asNumber() : undefined,
+        bm: bmObj instanceof PDFName ? bmObj.asString() : '',
+      });
+    }
+  } catch {
+    // ignore malformed ExtGState
+  }
+  return map;
+}
+
+function transformPoint(ctm, x, y) {
+  return [ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]];
+}
+
+function rectsOverlap(a, b, pad = 3) {
+  if (!a || !b) return false;
+  return (
+    a.minX <= b.maxX + pad &&
+    a.maxX >= b.minX - pad &&
+    a.minY <= b.maxY + pad &&
+    a.maxY >= b.minY - pad
+  );
+}
+
 function processStreamTextAndImages({
   src,
   resourcesDict,
   initialCtm = [1, 0, 0, 1, 0, 0],
   removedRawTextItems,
   removedImages,
+  removedHighlightAreas = [],
   matchedTextIds,
   matchedImageIds,
+  matchedHighlightIds = new Set(),
   hiddenPropNames,
   depth = 0,
   pdfDoc,
@@ -318,16 +435,42 @@ function processStreamTextAndImages({
 }) {
   const tokens = tokenizeContentStream(src);
   const removals = [];
+  const extGStateMap = buildExtGStateMap(resourcesDict);
 
-  let ctm = [...initialCtm];
-  const ctmStack = [];
+  let gsState = {
+    ctm: [...initialCtm],
+    fillYellow: false,
+    strokeYellow: false,
+    fillAlpha: 1,
+    strokeAlpha: 1,
+    lineWidth: 1,
+  };
+  const gsStack = [];
+
   let inText = false;
   let tm = [1, 0, 0, 1, 0, 0];
   let tlm = [1, 0, 0, 1, 0, 0];
   let leading = 0;
 
+  let pathStartOffset = null;
+  let pathPoints = [];
+  let clipPending = false;
+
   let operandStack = [];
   const mcStack = []; // track BDC/BMC/EMC nesting for hidden OC layers
+
+  const recordPoint = (ux, uy) => {
+    const [px, py] = transformPoint(gsState.ctm, ux, uy);
+    if (Number.isFinite(px) && Number.isFinite(py)) {
+      pathPoints.push([px, py]);
+    }
+  };
+
+  const resetPath = () => {
+    pathStartOffset = null;
+    pathPoints = [];
+    clipPending = false;
+  };
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -375,12 +518,119 @@ function processStreamTextAndImages({
     }
 
     if (op === 'q') {
-      ctmStack.push([...ctm]);
+      gsStack.push({ ...gsState, ctm: [...gsState.ctm] });
     } else if (op === 'Q') {
-      ctm = ctmStack.pop() || [...initialCtm];
+      gsState = gsStack.pop() || {
+        ctm: [...initialCtm],
+        fillYellow: false,
+        strokeYellow: false,
+        fillAlpha: 1,
+        strokeAlpha: 1,
+        lineWidth: 1,
+      };
     } else if (op === 'cm' && operandStack.length >= 6) {
       const m = operandStack.slice(-6).map((t) => t.num ?? 0);
-      ctm = multiplyMatrices(ctm, m);
+      gsState.ctm = multiplyMatrices(gsState.ctm, m);
+    } else if (op === 'gs' && operandStack.length >= 1) {
+      const nameTok = operandStack[operandStack.length - 1];
+      if (nameTok?.type === 'name') {
+        const gsEntry = extGStateMap.get(nameTok.value);
+        if (gsEntry) {
+          if (gsEntry.ca !== undefined) gsState.fillAlpha = gsEntry.ca;
+          if (gsEntry.CA !== undefined) gsState.strokeAlpha = gsEntry.CA;
+        }
+      }
+    } else if (op === 'rg' && operandStack.length >= 3) {
+      const [r, g, b] = operandStack.slice(-3).map((t) => t.num ?? 0);
+      gsState.fillYellow = isYellowRgbTuple(r, g, b);
+    } else if (op === 'RG' && operandStack.length >= 3) {
+      const [r, g, b] = operandStack.slice(-3).map((t) => t.num ?? 0);
+      gsState.strokeYellow = isYellowRgbTuple(r, g, b);
+    } else if (op === 'k' && operandStack.length >= 4) {
+      const [c, m, y, k] = operandStack.slice(-4).map((t) => t.num ?? 0);
+      gsState.fillYellow = isYellowCmykTuple(c, m, y, k);
+    } else if (op === 'K' && operandStack.length >= 4) {
+      const [c, m, y, k] = operandStack.slice(-4).map((t) => t.num ?? 0);
+      gsState.strokeYellow = isYellowCmykTuple(c, m, y, k);
+    } else if (op === 'g' || op === 'G') {
+      if (op === 'g') gsState.fillYellow = false;
+      else gsState.strokeYellow = false;
+    } else if ((op === 'sc' || op === 'scn') && operandStack.length >= 3) {
+      const nums = operandStack.filter((t) => t.type === 'number').map((t) => t.num ?? 0);
+      if (nums.length === 3) gsState.fillYellow = isYellowRgbTuple(nums[0], nums[1], nums[2]);
+      else if (nums.length === 4) gsState.fillYellow = isYellowCmykTuple(nums[0], nums[1], nums[2], nums[3]);
+      else gsState.fillYellow = false;
+    } else if ((op === 'SC' || op === 'SCN') && operandStack.length >= 3) {
+      const nums = operandStack.filter((t) => t.type === 'number').map((t) => t.num ?? 0);
+      if (nums.length === 3) gsState.strokeYellow = isYellowRgbTuple(nums[0], nums[1], nums[2]);
+      else if (nums.length === 4) gsState.strokeYellow = isYellowCmykTuple(nums[0], nums[1], nums[2], nums[3]);
+      else gsState.strokeYellow = false;
+    } else if (op === 'w' && operandStack.length >= 1) {
+      gsState.lineWidth = operandStack[operandStack.length - 1].num ?? 1;
+    } else if (op === 're' && operandStack.length >= 4) {
+      if (pathStartOffset === null) pathStartOffset = operandStack[operandStack.length - 4].start;
+      const rx = operandStack[operandStack.length - 4].num ?? 0;
+      const ry = operandStack[operandStack.length - 3].num ?? 0;
+      const rw = operandStack[operandStack.length - 2].num ?? 0;
+      const rh = operandStack[operandStack.length - 1].num ?? 0;
+      recordPoint(rx, ry);
+      recordPoint(rx + rw, ry);
+      recordPoint(rx + rw, ry + rh);
+      recordPoint(rx, ry + rh);
+    } else if ((op === 'm' || op === 'l') && operandStack.length >= 2) {
+      if (pathStartOffset === null) pathStartOffset = operandStack[operandStack.length - 2].start;
+      const px = operandStack[operandStack.length - 2].num ?? 0;
+      const py = operandStack[operandStack.length - 1].num ?? 0;
+      recordPoint(px, py);
+    } else if (op === 'W' || op === 'W*') {
+      clipPending = true;
+    } else if (op === 'n') {
+      resetPath();
+    } else if (
+      op === 'f' ||
+      op === 'F' ||
+      op === 'f*' ||
+      op === 'B' ||
+      op === 'B*' ||
+      op === 'b' ||
+      op === 'b*' ||
+      op === 'S' ||
+      op === 's'
+    ) {
+      const isFillOp = op !== 'S' && op !== 's';
+      const isStrokeOp = op !== 'f' && op !== 'F' && op !== 'f*';
+      const isYellowDraw =
+        (isFillOp && gsState.fillYellow) ||
+        (isStrokeOp && gsState.strokeYellow && gsState.lineWidth >= 4);
+      const isHiddenZeroAlpha =
+        (isFillOp && gsState.fillYellow && gsState.fillAlpha <= 0.02) ||
+        (isStrokeOp && gsState.strokeYellow && gsState.strokeAlpha <= 0.02);
+
+      if (!clipPending && isYellowDraw && pathStartOffset !== null && pathPoints.length >= 2) {
+        const xs = pathPoints.map((p) => p[0]);
+        const ys = pathPoints.map((p) => p[1]);
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        const bw = maxX - minX;
+        const bh = maxY - minY;
+        const pathBox = {
+          minX,
+          minY: minY - (isStrokeOp && !isFillOp ? gsState.lineWidth * 0.5 : 0),
+          maxX,
+          maxY: maxY + (isStrokeOp && !isFillOp ? gsState.lineWidth * 0.5 : 0),
+        };
+
+        // Avoid stripping full-page backgrounds (> 75% of letter height and width)
+        const isHighlightSized = bw > 2 && bw < 560 && (bh < 95 || !isFillOp);
+        const overlapsRemoved = removedHighlightAreas.find((area) => rectsOverlap(pathBox, area, 4));
+        if (isHiddenZeroAlpha || (isHighlightSized && overlapsRemoved)) {
+          if (overlapsRemoved?.id) matchedHighlightIds.add(overlapsRemoved.id);
+          removals.push({ start: pathStartOffset, end: tok.end, replacement: ' ' });
+        }
+      }
+      resetPath();
     } else if (op === 'BT') {
       inText = true;
       tm = [1, 0, 0, 1, 0, 0];
@@ -408,7 +658,7 @@ function processStreamTextAndImages({
         tm = [...tlm];
       }
 
-      const fullMatrix = multiplyMatrices(ctm, tm);
+      const fullMatrix = multiplyMatrices(gsState.ctm, tm);
       const curX = fullMatrix[4];
       const curY = fullMatrix[5];
 
@@ -483,7 +733,8 @@ function processStreamTextAndImages({
               if (subtype instanceof PDFName && subtype.asString() === '/Form') {
                 handledAsForm = true;
                 const ocRef = xObj.dict.get(PDFName.of('OC'));
-                if (ocRef instanceof PDFRef && hiddenOcgRefs?.has(ocRef.toString())) {
+                const ocResolved = xObj.dict.lookup(PDFName.of('OC'));
+                if (isOcDictHidden(ocRef, hiddenOcgRefs) || isOcDictHidden(ocResolved, hiddenOcgRefs)) {
                   removals.push({ start: nameTok.start, end: tok.end, replacement: ' ' });
                 } else {
                   let formMatrix = [1, 0, 0, 1, 0, 0];
@@ -503,11 +754,13 @@ function processStreamTextAndImages({
                       : processStreamTextAndImages({
                           src: formSrc,
                           resourcesDict: formRes,
-                          initialCtm: multiplyMatrices(ctm, formMatrix),
+                          initialCtm: multiplyMatrices(gsState.ctm, formMatrix),
                           removedRawTextItems,
                           removedImages,
+                          removedHighlightAreas,
                           matchedTextIds,
                           matchedImageIds,
+                          matchedHighlightIds,
                           hiddenPropNames: formHiddenProps,
                           depth: depth + 1,
                           pdfDoc,
@@ -536,8 +789,8 @@ function processStreamTextAndImages({
             [0, 1],
             [1, 1],
           ].map(([ux, uy]) => [
-            ctm[0] * ux + ctm[2] * uy + ctm[4],
-            ctm[1] * ux + ctm[3] * uy + ctm[5],
+            gsState.ctm[0] * ux + gsState.ctm[2] * uy + gsState.ctm[4],
+            gsState.ctm[1] * ux + gsState.ctm[3] * uy + gsState.ctm[5],
           ]);
           const minX = Math.min(...corners.map((c) => c[0]));
           const minY = Math.min(...corners.map((c) => c[1]));
@@ -583,13 +836,15 @@ function processStreamTextAndImages({
 export function editPageContentStream(
   pdfDoc,
   page,
-  { removedRawTextItems = [], removedImages = [], hiddenOcgRefs = new Set(), hiddenPropNames: precomputedHiddenProps = null }
+  {
+    removedRawTextItems = [],
+    removedImages = [],
+    removedHighlightAreas = [],
+    hiddenOcgRefs = new Set(),
+    hiddenPropNames: precomputedHiddenProps = null,
+  }
 ) {
   const hiddenPropNames = precomputedHiddenProps || getHiddenPropertyNamesForPage(page.node, hiddenOcgRefs);
-  if (removedRawTextItems.length === 0 && removedImages.length === 0 && hiddenPropNames.size === 0) {
-    return { matchedTextCount: 0, unmatchedTextItems: [], matchedImageCount: 0, unmatchedImages: [] };
-  }
-
   const src = getDecodedPageContentString(page);
   if (!src) {
     return {
@@ -597,11 +852,13 @@ export function editPageContentStream(
       unmatchedTextItems: removedRawTextItems,
       matchedImageCount: 0,
       unmatchedImages: removedImages,
+      matchedHighlightCount: 0,
     };
   }
 
   const matchedTextIds = new Set();
   const matchedImageIds = new Set();
+  const matchedHighlightIds = new Set();
   const resDict = page.node.lookup(PDFName.of('Resources'));
 
   const updated = processStreamTextAndImages({
@@ -609,8 +866,10 @@ export function editPageContentStream(
     resourcesDict: resDict,
     removedRawTextItems,
     removedImages,
+    removedHighlightAreas,
     matchedTextIds,
     matchedImageIds,
+    matchedHighlightIds,
     hiddenPropNames,
     pdfDoc,
     hiddenOcgRefs,
@@ -627,5 +886,6 @@ export function editPageContentStream(
     unmatchedTextItems: removedRawTextItems.filter((item) => !matchedTextIds.has(item._uid)),
     matchedImageCount: matchedImageIds.size,
     unmatchedImages: removedImages.filter((img) => !matchedImageIds.has(img.id)),
+    matchedHighlightCount: matchedHighlightIds.size,
   };
 }

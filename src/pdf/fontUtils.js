@@ -18,27 +18,33 @@ export function guessFontInfo(rawFontName = '') {
     (!/helvetica|arial|times|courier|sans|serif|mono/.test(lower) && rawFontName.length > 0);
 
   let mappedFamily = 'Helvetica';
-  if (/arial/.test(lower)) mappedFamily = 'Arial';
+  if (/arial|liberation\s*sans|nimbus\s*sans/.test(lower)) mappedFamily = 'Arial';
+  else if (/calibri|carlito|segoe\s*ui|aptos|helvetica/.test(lower)) mappedFamily = 'Helvetica';
   else if (/roboto\s*mono|robotomono/.test(lower)) mappedFamily = 'Roboto Mono';
   else if (/roboto/.test(lower)) mappedFamily = 'Roboto';
   else if (/poppins/.test(lower)) mappedFamily = 'Poppins';
   else if (/inter/.test(lower)) mappedFamily = 'Inter';
-  else if (/open\s*sans|opensans/.test(lower)) mappedFamily = 'Open Sans';
+  else if (/open\s*sans|opensans|verdana|tahoma|trebuchet|lato|nunito|source\s*sans/.test(lower)) mappedFamily = 'Open Sans';
   else if (/montserrat/.test(lower)) mappedFamily = 'Montserrat';
   else if (/plus\s*jakarta|jakarta/.test(lower)) mappedFamily = 'Plus Jakarta Sans';
   else if (/space\s*grotesk/.test(lower)) mappedFamily = 'Space Grotesk';
-  else if (/times/.test(lower)) mappedFamily = 'Times New Roman';
-  else if (/georgia/.test(lower)) mappedFamily = 'Georgia';
+  else if (/dm\s*sans/.test(lower)) mappedFamily = 'DM Sans';
+  else if (/outfit/.test(lower)) mappedFamily = 'Outfit';
+  else if (/times|cambria|caladea|liberation\s*serif|nimbus\s*roman/.test(lower)) mappedFamily = 'Times New Roman';
+  else if (/georgia|palatino|book\s*antiqua/.test(lower)) mappedFamily = 'Georgia';
   else if (/playfair/.test(lower)) mappedFamily = 'Playfair Display';
-  else if (/lora/.test(lower)) mappedFamily = 'Lora';
+  else if (/lora|century|baskerville/.test(lower)) mappedFamily = 'Lora';
   else if (/merriweather/.test(lower)) mappedFamily = 'Merriweather';
   else if (/garamond|cormorant/.test(lower)) mappedFamily = 'Cormorant Garamond';
+  else if (/cinzel/.test(lower)) mappedFamily = 'Cinzel';
   else if (/jetbrains/.test(lower)) mappedFamily = 'JetBrains Mono';
   else if (/fira\s*code|firacode/.test(lower)) mappedFamily = 'Fira Code';
-  else if (/courier/.test(lower)) mappedFamily = 'Courier New';
+  else if (/courier|consolas|menlo|monaco|dejavu\s*sans\s*mono|liberation\s*mono|inconsolata/.test(lower)) mappedFamily = 'Courier New';
   else if (/caveat/.test(lower)) mappedFamily = 'Caveat';
-  else if (/serif|cambria|palatino/.test(lower)) mappedFamily = 'Times New Roman';
-  else if (/mono|consolas|code|menlo/.test(lower)) mappedFamily = 'Courier New';
+  else if (/dancing/.test(lower)) mappedFamily = 'Dancing Script';
+  else if (/pacifico/.test(lower)) mappedFamily = 'Pacifico';
+  else if (/serif/.test(lower)) mappedFamily = 'Times New Roman';
+  else if (/mono|code/.test(lower)) mappedFamily = 'Courier New';
 
   return {
     rawFontName,

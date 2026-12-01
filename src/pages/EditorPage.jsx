@@ -32,6 +32,7 @@ export default function EditorPage({
   const [docName, setDocName] = useState(initialDocName || 'Document.pdf');
   const [zoom, setZoom] = useState(1.0);
   const [sharpeningLevel, setSharpeningLevel] = useState('ultra');
+  const [gridSettings, setGridSettings] = useState({ enabled: false, snap: true, size: 16 });
   const [activeTool, setActiveTool] = useState('select');
   const [activeShapeType, setActiveShapeType] = useState('rect');
   const [drawSettings, setDrawSettings] = useState({
@@ -155,6 +156,7 @@ export default function EditorPage({
       rotationDelta: 0,
       removedTextIds: [],
       removedImageIds: [],
+      removedHighlightIds: [],
       fabricJson: { version: '5.3.0', objects: [] },
     };
     pushPagesState((prev) => {
@@ -464,6 +466,8 @@ export default function EditorPage({
         zoom={zoom}
         onZoomChange={setZoom}
         onFitToScreen={handleFitToScreen}
+        gridEnabled={gridSettings.enabled}
+        onToggleGrid={() => setGridSettings((g) => ({ ...g, enabled: !g.enabled }))}
         currentPageNumber={activePageIndex + 1}
         totalPages={pagesState.length}
         onPrevPage={() => {
@@ -507,6 +511,7 @@ export default function EditorPage({
           pageMetadataMap={pageMetadataMap}
           zoom={zoom}
           sharpeningLevel={sharpeningLevel}
+          gridSettings={gridSettings}
           activeTool={activeTool}
           activeShapeType={activeShapeType}
           drawSettings={drawSettings}
@@ -543,6 +548,8 @@ export default function EditorPage({
             setSharpeningLevel(lvl);
             onToast(`Font sharpening set to ${lvl.toUpperCase()}`, 'info', 1800);
           }}
+          gridSettings={gridSettings}
+          onChangeGridSettings={(patch) => setGridSettings((g) => ({ ...g, ...patch }))}
           drawSettings={drawSettings}
           onChangeDrawSettings={(patch) => setDrawSettings((d) => ({ ...d, ...patch }))}
           onUpdateSelected={handleUpdateSelected}
@@ -650,6 +657,8 @@ export default function EditorPage({
                   setSharpeningLevel(lvl);
                   onToast(`Font sharpening set to ${lvl.toUpperCase()}`, 'info', 1800);
                 }}
+                gridSettings={gridSettings}
+                onChangeGridSettings={(patch) => setGridSettings((g) => ({ ...g, ...patch }))}
                 drawSettings={drawSettings}
                 onChangeDrawSettings={(patch) => setDrawSettings((d) => ({ ...d, ...patch }))}
                 onUpdateSelected={handleUpdateSelected}

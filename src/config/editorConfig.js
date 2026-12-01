@@ -3,7 +3,7 @@ import { StandardFonts } from 'pdf-lib';
 export const TOOLS = [
   { id: 'select', label: 'Select', shortcut: 'V', description: 'Select, move, resize, or rotate objects' },
   { id: 'editText', label: 'Edit Text', shortcut: 'E', description: 'Click existing PDF text to edit while preserving formatting' },
-  { id: 'addText', label: 'Add Text', shortcut: 'T', description: 'Click anywhere on page to insert new text' },
+  { id: 'addText', label: 'Text Box', shortcut: 'T', description: 'Click or drag on page to create a new editable text box' },
   { id: 'addImage', label: 'Add Image', shortcut: 'I', description: 'Insert JPG, PNG, or WebP image' },
   { id: 'deleteObject', label: 'Delete', shortcut: 'Del', description: 'Click text, image, or annotation to remove it' },
   { id: 'highlight', label: 'Highlight', shortcut: 'H', description: 'Draw translucent highlight box' },
